@@ -1,0 +1,117 @@
+# 02 GUI 框架与并发模型（gui_bus 与主窗口）
+
+> 本文档定义 gshell 的运行时骨架：主线程事件框架、`gui_bus` 总线、主窗口布局（菜单栏/标签页/状态栏）、事件路由分层、对话框纪律、定时器与节流、自动化钩子。控件语义依据 Tabby 标准库 `gui`（tkinter 风格库 + `gui` 原生插件），不在此重复；本文只写「本项目怎么用、边界在哪」。
+
+## 1. 总则
+
+- **一个主循环**：`main` 末尾进入 `gui.mainloop()`；除此之外主线程不阻塞。全部 UI 状态变更只发生在 mainloop 派发的回调里（事件 handler / `after/every` 定时器 / `post` 队列），控件状态无需加锁。
+- **一个总线**：GUI 层与快照层（L1/L3）之间的全部数据流经 `gui_bus`；视图模块永不直接摸共享 dict（继承 Shell「跨层通信经共享 dict + mutex，模块变量对外只读、改经导出函数」的纪律，SKILL 约定 40）。
+- **快照模块零改动**（[00](00-总览与架构.md) §2/C10）：它们被「照原样调用」——主线程直调导出函数；它们内部本就为「主循环轮询 + 常驻 emit + 发送队列」设计，gshell 照单执行（§3）。
+
+## 2. 运行时框架
+
+```
+主线程（唯一 GUI 执行体）
+  gui.mainloop()                       ← 等输入时释放解释器锁，emit 任务在此期间运行
+   ├─ 控件事件 handler（click/change/submit/select/key/resize/close/drop/file_dialog）
+   ├─ 菜单 handler（gui.menu → menu 事件）
+   ├─ 定时器（gui.after/every）：
+   │    bus_tick      30ms   拉快照层上报面 + 脏则刷新当前视图
+   │    speed_tick     1s    任务/传输速度快照差分（继承 Shell §8 毫秒墙钟快照）
+   │    ping_tick      5s    agent 就绪时 agent_ping_to(2000)（继承 Shell M7.1 行为）
+   │    render_flush ≥33ms   vt 脏区批渲染（[01](01-终端仿真层设计.md) §8）
+   └─ post 队列回调 ← emit 任务经 gui.post(fn, arg) 投递（唯一跨线程入口）
+后台（emit 任务，照 Shell 原架构）
+   SSH 读泵（ssh_transport 常驻 emit，独占 tcp_recv）
+   转发合并读泵（fwd——Shell M5 记录在案偏离：主线程内联 io_wait(0)；
+                 gshell 落在 bus_tick 里执行，节拍 30ms）
+   agent 会话状态机（agent_poll 在 bus_tick 内驱动；STARTING 阶段一次性有界阻塞可接受）
+```
+
+**忙则顺延**：`mainloop` 等输入才轮到 emit 跑——handler 与定时器必须微秒级（只读写共享状态 + 调 gui），任何阻塞等待（文件、网络、有界 join）留在 emit 任务里。`sftp_poll` 每路传输是「消费已到达块 + 投递请求」，不阻塞——照 Shell M4 设计即合规。
+
+## 3. `gui_bus` 模块
+
+GUI 层与快照层（L1/L3）之间的数据总线。职责：
+
+| 面 | 内容 |
+|---|---|
+| 下行（UI→快照） | 视图对快照模块导出函数直接调用（主线程，无锁）：`conn_*`（连接生命周期/重连）、`chan_*`、`sftp_start_upload/download` 与同步 op、`fwd_add_rule/remove/enable/disable`、`tasks_register/request_stop/prune_done`、`agent_connect/deploy/ping/task_start/sync_apply/rpc_run`、`config` 加载/保存 |
+| 上行（快照→UI） | bus_tick 拉取：连接状态、channel 事件队列、任务注册表快照（`tasks_snapshot`）、转发规则表、agent 状态机状态、SFTP 目录缓存/传输进度；发现变化 → 调当前视图 `refresh()` |
+| 即时通道 | emit 任务里 `gui.post(bus_onpost, tag)`——tag 是整数（铁律：emit 只传 int），回调在主线程读共享 dict 后派发；仅「必须亚 tick 级」的事件用它（连接完成/断开、传输完成/失败） |
+| 视图注册表 | `bus_register_view(name, build_fn, refresh_fn, on_show_fn, on_hide_fn, on_reserve_key_fn)`；`bus_set_input_sink(sink_widget)` 注册键盘保留键处理入口（[01](01-终端仿真层设计.md) §6/§7） |
+
+**视图统一协议**（六视图 + 连接管理器页共同实现，`main` 装配）：
+
+```
+build(page_frame)        // 建控件树并布局（一次性）
+on_show() / on_hide()    // 焦点/懒初始化/天线显隐（对齐 Shell on_focus/on_blur 语义）
+refresh()                // bus_tick 检测到数据面变化时调用；自取所需快照，幂等
+on_reserve_key(key,mods) // 全局保留键命中时路由到此；返回 1=已消费
+```
+
+## 4. 主窗口与布局
+
+**单窗口状态机**（ADR-4）：`gui.window(title, 1024, 680)` 一个窗口两副面孔：
+
+1. **登录页**（无参数启动）：已存别名 listbox（来自 config `servers`）+ 工具条（连接/新建/删除/直接输入 user@host 输入框）+ 状态行。连接成功 → 原地切主页；断开 → 回登录页（列表保留）。`myssh ubuntu` 式直连（CLI 别名/`user@host`/`-p/-i/-L/-R/-D/--config/-v` 参数继承 Shell config 模块）跳过登录页直接进主页。
+2. **主页**：`gui.tabs` 六页（Shell/Files/Tasks/Ports/Mirror/Command——页即 frame，各视图 build 进去），底部**状态栏**（连接态 + RTT（`[已连接] · Nms`，5s 自刷，继承 Shell）+ 活动任务数/速度 + 当前视图 hint 区）。
+
+```
+┌ gshell — ubuntu ────────────────────────────────┐
+│ 会话(S) 视图(V) 工具(T) 帮助(H)        ← 菜单栏  │
+│ [Shell][Files][Tasks][Ports][Mirror][Command]   │  ← gui.tabs（标题=各视图，
+│ ┌─────────────────────────────────────────────┐ │    OSC 标题 [01] §8 写这里）
+│ │                                             │ │
+│ │            当前页（各视图）                 │ │
+│ │                                             │ │
+│ ├─────────────────────────────────────────────┤ │
+│ │ ● 已连接 · 12ms │ 2 任务 · 3.4 MB/s │ <hint>│ │  ← 状态栏
+└─────────────────────────────────────────────────┘
+```
+
+- **菜单栏**（一层下拉，无自定义快捷键——库限制）：会话（新建连接/断开/重连/退出）、视图（六页跳转 = `tab_select`）、工具（部署 agent/打开配置目录/立即体检 selftest）、帮助（关于/版本）。
+- **全局保留键**（窗口 handler 层截获，先于透传）：`Ctrl+Tab`/`Ctrl+Shift+Tab`/`Ctrl+PageDown/U` 切页；`Ctrl+1..6` 跳页；`Ctrl+Shift+V` 粘贴（路由给终端页/聚焦天线）；`Ctrl+Shift+I` 中文输入（聚焦天线）。其余按键默认透传（[01](01-终端仿真层设计.md) §6）。焦点在某页输入控件（搜索框/天线）时该控件吃掉的键不再全局化——各页 hint 行写明当页键位。
+- **标题栏**：窗口标题 = `gshell — <当前会话>`；各标签页标题 = 视图名（Shell 会话页可被 OSC 标题改写）。
+
+## 5. 事件路由分层（键盘）
+
+```
+按键 → 焦点控件（输入框/天线/textarea 渲染载体）消化 → 消化不掉 → 窗口 handler（全局保留键）
+                                                        → 再消化不掉 → 当前视图 on_reserve_key → 透传编码
+无焦点控件时：全部按键直达窗口 handler —— shell 页默认形态（ADR-5）
+鼠标：各控件自受（click/press/drag/wheel/motion-需订阅）；shell 页鼠标事件 → vt 编码（远端开了鼠标模式）或滚动（回看）
+```
+
+**各页输入焦点默认**：Files/Tasks/Ports/Mirror/Command 各有常驻输入框/列表（焦点自然落控件）；Shell 页默认无焦点（按键全达），天线按需聚焦——[01](01-终端仿真层设计.md) §7。
+
+## 6. 对话框与文件对话框纪律
+
+- `gui.dialog`（确认/输入收集/新建表单）：**对话框里不能再开对话框**（库抛错）——所有「对话框中再问一步」的流程（如 Mirror 的选目录 + diff + 应用）设计成**页内多态**（browse/input/confirm 三态，继承 Shell 视图三态惯例），跨页选择用 `gui.file_dialog`。
+- `gui.file_dialog` 异步（结果经 `file_dialog` 事件派发到窗口 handler，按请求 id 关联）：**同一父窗口同时只允许一个在途请求**——gui_bus 排队（串行发起）。
+- 每个对话框入口控件用 `gui.describe(name:/hint:)` 命名（自动化依赖，§8）。
+
+## 7. 主题、字体与 DPI
+
+- 主题跟随系统亮/暗（库默认），`gui.theme(accent:…)` 允许品牌微调；亮暗切换即时生效（库保证）。
+- **字体**：UI 用库默认链（Inter + 系统 CJK）；终端区等宽依赖 G0 尖峰①结论（环境变量 `TABBY_GUI_FONT` 按平台清单：Windows `consolas.ttf;cascadia.ttf`、Linux `DejaVuSansMono.ttf;NotoSansMonoCJKsc`、macOS `SF Mono`，或 `font_add` 链尾方案——尖峰实测「textarea 网格对齐是否达标」）。
+- DPI 全逻辑像素，跨缩放显示器自动重排（库保证）；字号变更后各视图按度量重算格数（[01](01-终端仿真层设计.md) §9）。
+
+## 8. 自动化与测试钩子
+
+- 运行：`vm --gui-automation gshell <产物>`（或 `.tb` 直跑模式）——gui 库自动起 IPC 监听 + token 文件；`--deny ipc`/`json` 插件缺席时自动降级关闭（库行为）。**本项目不为此写代码**，纪律只有两条：① 所有输入控件 `describe` 命名；② 所有破坏性动作（断开/删除/终止/应用）可经 automation `act` 触发（即必须是真按钮/列表项，不得只绑键盘）。
+- E2E（G7）：offscreen 模式 + automation 协议（`find/wait/act/sync/screenshot`）+ golden 截图比对；进程内测试直接用库的 `tree/act/inject/snapshot`。
+- `gui.info()` 的 `paint_ms/event_ms` 进 perf 冒烟报表（性能预算：[01](01-终端仿真层设计.md) §8 帧节流下 handler P95 < 5ms）。
+
+## 9. 语言铁律映射（GUI 层特有部分）
+
+| 铁律（SKILL 约定） | gshell 落实 |
+|---|---|
+| gui 主线程专属（库规则） | C8：emit 任务只准 `gui.post`；全部控件调用在主线程回调内 |
+| 一个 socket 一个读者 | SSH socket 唯一读者=读泵（快照照旧）；本地转发 socket 唯一读者=合并读泵；**天线/文件对话框不涉 socket** |
+| emit/await 只传 int，payload 走共享 dict | gui_bus 上行为准；`post(fn, arg)` 的 arg 只传 int 标签 |
+| 发送走队列（txq） | 不变（快照模块内部） |
+| 模块变量对外只读，改经导出函数 | gui_bus 与快照模块之间全部经导出函数/共享 dict 读写函数 |
+| `notfound` 只进 `any`；跨类型比较抛错；事件属性块跨行；单行多语句只执行第一条 | 全域通用，无 GUI 豁免——事件 handler 即普通函数 |
+| `var` 函数级作用域/块不占层级 | 视图控件句柄一律模块顶层 `var`（前缀 `w_`/页名），与 Shell「每 tab 一组句柄」惯例对齐 |
+| 字符串反引号；注释只有 `//`；`stream` 存二进制 | 继承 |
