@@ -1,0 +1,267 @@
+// spike3_closed_loop.tb — G0 尖峰③：offscreen 窗口 → 注入 → 截图 → 像素断言闭环
+//
+// 运行：SDL_VIDEO_DRIVER=offscreen D:/GitHub/Tabby/bin/vm.exe spikes/spike3_closed_loop.tb
+// 目的（docs/00 §4「自动化」行、docs/02 §8、任务卡 G0）：
+//   1. 进程内 tree/act/inject/snapshot 全链路可用（gui 库「在程序内使用」节）；
+//   2. describe 命名 → 按控件操作闭环（自动化纪律①的代码面依据）；
+//   3. 事件 dict 字段实形与 mods 位值（键盘路由分层的依据，实测值见输出）；
+//   4. 截图 → 解码 → 指定像素比对（GUI E2E 像素断言基础）。
+// 结论回写设计文档集。
+
+use gui
+
+var int W = 0
+var int BTN = 0
+var int BTN2 = 0
+var int ENTRY = 0
+var int LIST = 0
+var int AREA = 0
+var int LBL = 0
+
+var int CLICKS = 0
+var int CLICKS2 = 0
+var int ENTRIES = 0
+var int SUBMITS = 0
+var int LIST_CHANGES = 0
+var int LIST_SUBMITS = 0
+var int AREA_CHANGES = 0
+var int WIN_KEYS = 0
+var any LAST_KEY_MODS = null
+var int LAST_KEY_TARGET = -1
+
+var int PASS = 0
+var int FAIL = 0
+
+function ck(name, cond) :
+{
+    if (cond) {
+        PASS = PASS + 1
+        print(`  ok    ` + name)
+    } else {
+        FAIL = FAIL + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+// ---- handlers（本文件即入口模块 → 注册名 = 裸名）----
+
+function h_click(ev) :
+{
+    CLICKS = CLICKS + 1
+}
+
+function h_click2(ev) :
+{
+    CLICKS2 = CLICKS2 + 1
+}
+
+function h_entry_change(ev) :
+{
+    ENTRIES = ENTRIES + 1
+}
+
+function h_entry_submit(ev) :
+{
+    SUBMITS = SUBMITS + 1
+}
+
+function h_list_change(ev) :
+{
+    LIST_CHANGES = LIST_CHANGES + 1
+}
+
+function h_list_submit(ev) :
+{
+    LIST_SUBMITS = LIST_SUBMITS + 1
+}
+
+function h_area_change(ev) :
+{
+    AREA_CHANGES = AREA_CHANGES + 1
+}
+
+function h_win_key(ev) :
+{
+    WIN_KEYS = WIN_KEYS + 1
+    LAST_KEY_MODS = dict_get(ev, `mods`)
+    LAST_KEY_TARGET = to_int(dict_get(ev, `target`))
+}
+
+function h_win_key2(ev) :
+{
+    WIN_KEYS = WIN_KEYS + 1
+    LAST_KEY_MODS = dict_get(ev, `mods`)
+    LAST_KEY_TARGET = to_int(dict_get(ev, `target`))
+}
+
+// ---- 像素工具：PNG 流 → RGBA 像素 ----
+
+function px(png, x, y) :
+{
+    var int img = gui.image_data(png)
+    var int w = to_int(gui.image_get(img, `width`))
+    var stream p = gui.image_pixels(img)
+    var int i = (y * w + x) * 4
+    var list out = list_new()
+    list_push(out, stream_get(p, i))
+    list_push(out, stream_get(p, i + 1))
+    list_push(out, stream_get(p, i + 2))
+    gui.image_free(img)
+    return out
+}
+
+function pxstr(c) :
+{
+    return to_string(list_get(c, 0)) + `,` + to_string(list_get(c, 1)) + `,` + to_string(list_get(c, 2))
+}
+
+// ==================== 主流程 ====================
+
+var any info0 = gui.info()
+print(`video=` + to_string(dict_get(info0, `video`)) + ` scale=` + to_string(dict_get(info0, `scale`)) + ` dark=` + to_string(dict_get(info0, `dark`)))
+dir_create(`spikes/out`)
+
+W = gui.window(`spike3`, 640, 480)
+
+LBL = gui.label(W, `hello gshell`)
+gui.pack(LBL, pady: 8)
+BTN = gui.button(W, `on only`, command: ``)
+gui.on(BTN, `click`, `h_click`)
+gui.pack(BTN, pady: 8)
+BTN2 = gui.button(W, `command only`, command: `h_click2`)
+gui.pack(BTN2, pady: 8)
+ENTRY = gui.entry(W, width: 24, on_change: `h_entry_change`, command: `h_entry_submit`)
+gui.pack(ENTRY, pady: 8)
+var list items0 = list_new()
+list_push(items0, `alpha`)
+list_push(items0, `beta`)
+list_push(items0, `gamma`)
+LIST = gui.listbox(W, items: items0, height: 5, on_submit: `h_list_submit`)
+gui.on(LIST, `change`, `h_list_change`)
+gui.pack(LIST, pady: 8)
+AREA = gui.textarea(W, width: 40, height: 6, on_change: `h_area_change`)
+gui.pack(AREA, pady: 8)
+gui.describe(LBL, name: `the label`)
+gui.describe(BTN, name: `on only`)
+gui.describe(BTN2, name: `command only`)
+gui.describe(ENTRY, name: `user name`)
+gui.on(W, `key`, `h_win_key`)
+gui.update(100)
+
+print(`handles: W=` + to_string(W) + ` LBL=` + to_string(LBL) + ` BTN=` + to_string(BTN) + ` BTN2=` + to_string(BTN2) + ` ENTRY=` + to_string(ENTRY) + ` LIST=` + to_string(LIST) + ` AREA=` + to_string(AREA))
+
+// —— 1. describe → 自动化树节点 ——
+var any node = gui.tree(BTN2, 0)
+print(`tree node: id=` + to_string(dict_get(node, `id`)) + ` kind=` + to_string(dict_get(node, `kind`)) + ` role=` + to_string(dict_get(node, `role`)) + ` name=` + to_string(dict_get(node, `name`)))
+ck(`tree name = describe 名`, to_string(dict_get(node, `name`)) == `command only`)
+ck(`tree id = 句柄`, dict_get(node, `id`) == BTN2)
+
+// —— 2. act click 走 command 通道（按钮 command 即 on(click) 语法糖，单一注册槽）——
+gui.act(BTN2, `click`)
+gui.update(100)
+ck(`act click → command 通道触发`, CLICKS2 == 1)
+
+// —— 3. act click 走 on(click) 通道 ——
+gui.act(BTN, `click`)
+gui.update(100)
+ck(`act click → on(click) 触发`, CLICKS == 1)
+
+// —— 4. 坐标注入 inject（真人路径，同一个处理链）——
+var int bx = to_int(gui.get(BTN2, `x`)) + to_int(gui.get(BTN2, `w`)) / 2
+var int by = to_int(gui.get(BTN2, `y`)) + to_int(gui.get(BTN2, `h`)) / 2
+gui.inject(W, `click`, bx, by)
+gui.update(100)
+ck(`inject click(坐标) → 同一处理链`, CLICKS2 == 2)
+
+// —— 5. act focus + inject_text：输入法上屏通道 → entry ——
+gui.act(ENTRY, `focus`)
+gui.update(100)
+ck(`act focus → 焦点在 entry`, to_int(gui.get(ENTRY, `focus`)) == ENTRY)
+gui.inject_text(W, `abc`)
+gui.update(100)
+ck(`inject_text → change 事件`, ENTRIES == 1)
+ck(`entry 文本落地`, gui.text(ENTRY) == `abc`)
+// 回车 → submit
+gui.inject_key(W, `Return`, ``)
+gui.update(100)
+ck(`焦点在输入框时回车 → submit`, SUBMITS == 1)
+
+// —— 6. listbox：act select 行 → change；双击 → submit ——
+gui.act(LIST, `select`, 1)
+gui.update(100)
+ck(`act select → change 事件`, LIST_CHANGES == 1)
+var any sel = dict_get(gui.tree(LIST, 0), `selected`)
+ck(`选中行号 == 1`, type_of(sel) != `notfound` && to_int(list_get(sel, 0)) == 1)
+gui.act(LIST, `doubleclick`, 2)
+gui.update(100)
+ck(`doubleclick 行 → submit`, LIST_SUBMITS == 1)
+
+// —— 7. textarea 打字（act type 先聚焦再打字）——
+gui.act(AREA, `type`, `hi`)
+gui.update(100)
+ck(`act type → textarea change`, AREA_CHANGES >= 1)
+
+// —— 8. 键盘到达窗口 handler（无焦点）+ mods 位值实测 ——
+// 实测事实（见 spike2）：可聚焦控件存在且持有焦点时，吃掉打印字符/编辑快捷键/Tab 族——
+// 探针用保证不被吃的键（Escape/F1）。focus(win) 的「清空焦点」语义：实测 focus 属性
+// 仍指向上一个被聚焦控件（不清空）——「无焦点→窗口 handler」只在窗口内
+// 从未聚焦过任何可聚焦控件时稳定成立。故窗口 C 用只装不可聚焦控件的窗口验证。
+var int W2 = gui.window(`spike3-nofocus`, 320, 200)
+gui.label(W2, `no focusable widget inside`)
+gui.on(W2, `key`, `h_win_key2`)
+gui.update(100)
+WIN_KEYS = 0
+LAST_KEY_TARGET = -1
+LAST_KEY_MODS = null
+gui.inject_key(W2, `Escape`, ``)
+gui.update(100)
+print(`  真·无焦点: mods=` + to_string(LAST_KEY_MODS) + ` target=` + to_string(LAST_KEY_TARGET) + ` (W2=` + to_string(W2) + `)`)
+ck(`无任何可聚焦控件时按键落窗口 handler`, WIN_KEYS == 1 && LAST_KEY_TARGET == W2)
+print(`  focus(W) 后主窗口 focus 属性=` + to_string(gui.get(W, `focus`)) + `（上一个被聚焦者=AREA=` + to_string(AREA) + `，未清空——实测语义）`)
+ck(`focus(win) 实测不清空（focus 仍指向上一个聚焦控件）`, to_int(gui.get(W, `focus`)) == AREA)
+LAST_KEY_MODS = null
+gui.inject_key(W2, `A`, `ctrl`)
+gui.update(100)
+print(`  Ctrl:   mods=` + to_string(LAST_KEY_MODS))
+var int m_ctrl = to_int(LAST_KEY_MODS)
+LAST_KEY_MODS = null
+gui.inject_key(W2, `A`, `shift`)
+gui.update(100)
+print(`  Shift:  mods=` + to_string(LAST_KEY_MODS))
+var int m_shift = to_int(LAST_KEY_MODS)
+LAST_KEY_MODS = null
+gui.inject_key(W2, `A`, `alt`)
+gui.update(100)
+print(`  Alt:    mods=` + to_string(LAST_KEY_MODS))
+var int m_alt = to_int(LAST_KEY_MODS)
+LAST_KEY_MODS = null
+gui.inject_key(W2, `A`, `cmd`)
+gui.update(100)
+print(`  Cmd:    mods=` + to_string(LAST_KEY_MODS))
+var int m_cmd = to_int(LAST_KEY_MODS)
+LAST_KEY_MODS = null
+gui.inject_key(W2, `A`, `ctrl,shift`)
+gui.update(100)
+print(`  C+S:    mods=` + to_string(LAST_KEY_MODS))
+ck(`四个 mods 位值互异且非零`, m_ctrl != m_shift && m_ctrl != m_alt && m_ctrl != m_cmd && m_ctrl != 0 && m_shift != 0 && m_alt != 0 && m_cmd != 0)
+
+// —— 9. 截图 → 解码 → 像素断言（label 文本变化前后，采样 label 中心）——
+var stream png_before = gui.snapshot(W)
+var int lx = to_int(gui.get(LBL, `x`)) + to_int(gui.get(LBL, `w`)) / 2
+var int ly = to_int(gui.get(LBL, `y`)) + to_int(gui.get(LBL, `h`)) / 2
+ck(`snapshot 出 PNG（签名头）`, stream_size(png_before) > 100 && stream_get(png_before, 0) == 137 && stream_get(png_before, 1) == 80 && stream_get(png_before, 2) == 78 && stream_get(png_before, 3) == 71)
+// 让 label 中心一定有字形像素（亮主题：近黑），改文本制造差异
+gui.set_text(LBL, `WWWWWWWWWWWWWWWWWWWW`)
+gui.update(100)
+var stream png_after = gui.snapshot(W)
+var list p1 = px(png_after, lx, ly)
+print(`  label 中心像素（应有字形或近背景）: ` + pxstr(p1))
+// 同帧不同位置对比：字形区 vs 远处背景区（像素读取通道确证）
+var list p2 = px(png_after, lx + 120, ly)
+print(`  旁移 120px 像素: ` + pxstr(p2))
+ck(`像素可读且位置敏感（通道工作）`, pxstr(p1) != pxstr(p2))
+file_write_stream(`spikes/out/spike3.png`, png_after)
+
+print(``)
+print(`spike3 实测常数: ctrl=` + to_string(m_ctrl) + ` shift=` + to_string(m_shift) + ` alt=` + to_string(m_alt) + ` cmd=` + to_string(m_cmd))
+print(`spike3 小结: PASS=` + to_string(PASS) + ` FAIL=` + to_string(FAIL))

@@ -1,0 +1,64 @@
+[info:0] => Compiling spikes/spike2_key_matrix.tb
+[info:0] => Compiled successfully
+== mods 位值标定（inject 写法 → 事件 mods 值，窗口 C）==
+  inject mods (空) -> 事件 mods 值 = 0
+  inject mods shift -> 事件 mods 值 = 1
+  inject mods ctrl -> 事件 mods 值 = 64
+  inject mods alt -> 事件 mods 值 = 256
+  inject mods cmd -> 事件 mods 值 = 1024
+  inject mods primary -> 事件 mods 值 = 64
+  inject mods ctrl,shift -> 事件 mods 值 = 65
+
+== 场景 A：焦点在 textarea（窗口 A）==
+| 键+修饰 | 到达 | 控件效果 |
+| A+- | 无 | - |
+| Space+- | 无 | - |
+| Return+- | 无 | 文本变 光标动 change select  |
+| Backspace+- | 无 | 文本变 光标动 change select  |
+| Delete+- | 无 | - |
+| Left+- | 无 | - |
+| Right+- | 无 | - |
+| Up+- | 无 | - |
+| Down+- | 无 | - |
+| Home+- | 无 | - |
+| End+- | 无 | - |
+| PageUp+- | 无 | - |
+| PageDown+- | 无 | - |
+| Insert+- | widget | - |
+| Tab+- | 无 | 文本变 光标动 change select  |
+| Tab+shift | 无 | - |
+| Tab+ctrl | 无 | - |
+| Escape+- | widget | - |
+| F1+- | widget | - |
+| F10+- | widget | - |
+| A+ctrl | 无 | select  |
+| C+ctrl | 无 | - |
+| V+ctrl | 无 | change select  |
+| Z+ctrl | 无 | change select  |
+| A+ctrl,shift | 无 | - |
+| V+ctrl,shift | 无 | change select  |
+| I+ctrl,shift | widget | - |
+| C+alt | widget | - |
+| PageDown+ctrl | 无 | - |
+| PageUp+ctrl | 无 | 光标动 select  |
+
+== 场景 B：焦点在 entry（窗口 B）==
+| 键+修饰 | 到达 | 控件效果 |
+| A+- | 无 | - |
+| Return+- | 无 | submit  |
+| Tab+- | 无 | - |
+| Escape+- | widget | - |
+| F1+- | widget | - |
+| A+ctrl | 无 | - |
+| C+ctrl | 无 | - |
+| V+ctrl | 无 | 文本变 光标动 change  |
+
+== 场景 C：无焦点（窗口 C，仅不可聚焦控件）==
+| 键+修饰 | 到达 | 控件效果 |
+| A+- | win | - |
+| A+ctrl | win | - |
+| Tab+- | win | - |
+| F1+- | win | - |
+
+spike2 结束（矩阵直接读输出）
+[info:0] => Program finished.

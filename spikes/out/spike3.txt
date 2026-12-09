@@ -1,0 +1,36 @@
+[info:0] => Compiling spikes/spike3_closed_loop.tb
+[info:0] => Compiled successfully
+video=offscreen scale=notfound dark=false
+handles: W=1 LBL=2 BTN=3 BTN2=4 ENTRY=5 LIST=6 AREA=7
+tree node: id=4 kind=button role=button name=command only
+  ok    tree name = describe 名
+  ok    tree id = 句柄
+  ok    act click → command 通道触发
+  ok    act click → on(click) 触发
+  ok    inject click(坐标) → 同一处理链
+  ok    act focus → 焦点在 entry
+  ok    inject_text → change 事件
+  ok    entry 文本落地
+  ok    焦点在输入框时回车 → submit
+  ok    act select → change 事件
+  ok    选中行号 == 1
+  ok    doubleclick 行 → submit
+  ok    act type → textarea change
+  真·无焦点: mods=0 target=8 (W2=8)
+  ok    无任何可聚焦控件时按键落窗口 handler
+  focus(W) 后主窗口 focus 属性=7（上一个被聚焦者=AREA=7，未清空——实测语义）
+  ok    focus(win) 实测不清空（focus 仍指向上一个聚焦控件）
+  Ctrl:   mods=64
+  Shift:  mods=1
+  Alt:    mods=256
+  Cmd:    mods=1024
+  C+S:    mods=65
+  ok    四个 mods 位值互异且非零
+  ok    snapshot 出 PNG（签名头）
+  label 中心像素（应有字形或近背景）: 243,243,243
+  旁移 120px 像素: 75,75,77
+  ok    像素可读且位置敏感（通道工作）
+
+spike3 实测常数: ctrl=64 shift=1 alt=256 cmd=1024
+spike3 小结: PASS=18 FAIL=0
+[info:0] => Program finished.

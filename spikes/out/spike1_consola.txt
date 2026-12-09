@@ -1,0 +1,21 @@
+[info:0] => Compiling spikes/spike1_font_grid.tb
+[info:0] => Compiled successfully
+font chain head: C:\Windows\Fonts\consola.ttf …
+  ok    ⑥ font_add 通道可用
+row_height=16
+  ok    行高统一（row_height>0）
+  ok    text_tag 返回 id（接口层）
+png=1000x600 TOPY=10
+① 20M=[7 166] 19M=[7 163] 20i=[8 165]
+  ok    ① 等宽成立（20i 右缘≈20M 右缘，容差 6px）
+② 制表行: [10 74] [10 74] [8 117]
+  FAIL  ② 制表符三行右缘一致（笔画对齐，容差 6px）
+③ CJK 墨迹宽=110 / 8M 参照宽=63 → 比值=171%（等宽链期望 ≈200%）
+④ 组合附加符行=[8 113] vs 8M 参照=[7 70]（期望右缘相等）
+⑤ tag 红像素 x=-1
+  FAIL  ⑤ text_tag 着色像素可辨（红）
+⑦ emoji 行=[7 113]（彩色 emoji 走回退，宽度不保证——R7 由 vt 定值）
+saved spikes/out/spike1_consola.png
+
+spike1 [consola] 小结: PASS=4 FAIL=2
+[info:0] => Program finished.

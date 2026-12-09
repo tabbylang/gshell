@@ -1,0 +1,21 @@
+[info:0] => Compiling spikes/spike1_font_grid.tb
+[info:0] => Compiled successfully
+font chain head: <builtin>/Inter-Regular.ttf …
+  ok    ⑥ font_add 通道可用
+row_height=18
+  ok    行高统一（row_height>0）
+  ok    text_tag 返回 id（接口层）
+png=1000x600 TOPY=10
+① 20M=[8 265] 19M=[8 226] 20i=[8 66]
+  FAIL  ① 等宽成立（20i 右缘≈20M 右缘，容差 6px）
+② 制表行: [11 92] [11 92] [11 112]
+  FAIL  ② 制表符三行右缘一致（笔画对齐，容差 6px）
+③ CJK 墨迹宽=109 / 8M 参照宽=101 → 比值=106%（等宽链期望 ≈200%）
+④ 组合附加符行=[7 103] vs 8M 参照=[8 109]（期望右缘相等）
+⑤ tag 红像素 x=-1
+  FAIL  ⑤ text_tag 着色像素可辨（红）
+⑦ emoji 行=[8 113]（彩色 emoji 走回退，宽度不保证——R7 由 vt 定值）
+saved spikes/out/spike1_default.png
+
+spike1 [default] 小结: PASS=3 FAIL=3
+[info:0] => Program finished.

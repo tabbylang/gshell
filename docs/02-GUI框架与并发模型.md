@@ -30,6 +30,8 @@
 
 **忙则顺延**：`mainloop` 等输入才轮到 emit 跑——handler 与定时器必须微秒级（只读写共享状态 + 调 gui），任何阻塞等待（文件、网络、有界 join）留在 emit 任务里。`sftp_poll` 每路传输是「消费已到达块 + 投递请求」，不阻塞——照 Shell M4 设计即合规。
 
+**G0 实测注记**：`update(timeout_ms)` 的语义是「最多等 `timeout_ms` 等**第一个**事件」——启动时窗口获得焦点会把焦点自动交给 Tab 顺序第一个可获得焦点控件并派发 focus 事件，一次 `update` 可能因此提前返回；凡「等某事件发生再断言」的代码一律写有界轮询循环，别指望单次长超时。
+
 ## 3. `gui_bus` 模块
 
 GUI 层与快照层（L1/L3）之间的数据总线。职责：
@@ -83,6 +85,10 @@ on_reserve_key(key,mods) // 全局保留键命中时路由到此；返回 1=已�
 鼠标：各控件自受（click/press/drag/wheel/motion-需订阅）；shell 页鼠标事件 → vt 编码（远端开了鼠标模式）或滚动（回看）
 ```
 
+**G0 尖峰②实测确认（2026-12-10，`spikes/spike2_key_matrix.tb`，矩阵存档 `spikes/out/spike2_matrix.txt`）**：上述分层与库实测行为逐条一致——无焦点时打印字符/Tab/F 键全部达窗口 handler；输入控件吃掉的键（字符、方向、编辑快捷键、回车）不产生 key event，控件自身 `on(key)` 绑定优先于窗口 handler；`mods` 位掩码实测：`shift=1`、`ctrl=64`、`alt=256`、`primary`(cmd)=`1024`（注入端写法 `primary` 三平台通用，非 macOS 即 64）。键盘路由与全局保留键按此实现。
+
+**实测补充：程序化「取消焦点」无通道**。`focus(窗口)` 实测不清空（`focus` 属性仍指向上一个被聚焦控件——与 gui 库文档「传窗口则清空焦点」的口径不符，已记语言维护方台账）；`focus(0)` 抛 unknown handle。影响：「无焦点→窗口 handler」只在窗口内**从未聚焦过任何可聚焦控件**时稳定成立；天线一旦聚焦无法退回无焦点态。落地方案：Esc 退出天线 = 焦点交给我方预置的**隐形焦点锚点**（一个常驻、近零尺寸、可聚焦的 button，`enabled` 但视觉隐藏于状态栏角落，Tab 顺序置末），它持有焦点时各键无控件消耗 → 照常落窗口 handler。各视图实现时统一走 `gui_bus` 的这一个锚点。
+
 **各页输入焦点默认**：Files/Tasks/Ports/Mirror/Command 各有常驻输入框/列表（焦点自然落控件）；Shell 页默认无焦点（按键全达），天线按需聚焦——[01](01-终端仿真层设计.md) §7。
 
 ## 6. 对话框与文件对话框纪律
@@ -94,7 +100,7 @@ on_reserve_key(key,mods) // 全局保留键命中时路由到此；返回 1=已�
 ## 7. 主题、字体与 DPI
 
 - 主题跟随系统亮/暗（库默认），`gui.theme(accent:…)` 允许品牌微调；亮暗切换即时生效（库保证）。
-- **字体**：UI 用库默认链（Inter + 系统 CJK）；终端区等宽依赖 G0 尖峰①结论（环境变量 `TABBY_GUI_FONT` 按平台清单：Windows `consolas.ttf;cascadia.ttf`、Linux `DejaVuSansMono.ttf;NotoSansMonoCJKsc`、macOS `SF Mono`，或 `font_add` 链尾方案——尖峰实测「textarea 网格对齐是否达标」）。
+- **字体**：UI 用库默认链（Inter + 系统 CJK）；终端区等宽按 G0 尖峰①实测落定（见 [01](01-终端仿真层设计.md) §8：ASCII 网格达标、CJK 按码点宽不达网格）——部署侧按平台清单把等宽字体顶到链首（`TABBY_GUI_FONT`：Windows `consolas.ttf;cascadia.ttf`、Linux `DejaVuSansMono.ttf;NotoSansMonoCJKsc`、macOS `SF Mono`，`font_add`/`font_add_data` 追加通道实测可用），G7 字体配置项需留「拉丁+CJK 宽度比匹配的组合字体」入口以消除混合行列漂移。
 - DPI 全逻辑像素，跨缩放显示器自动重排（库保证）；字号变更后各视图按度量重算格数（[01](01-终端仿真层设计.md) §9）。
 
 ## 8. 自动化与测试钩子

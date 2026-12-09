@@ -1,0 +1,57 @@
+// gui_bus.tb — GUI 层与快照层的数据总线（G0 空壳：注册表 + tick 骨架）
+//
+// 完整职责见 docs/02 §3：下行直调快照导出函数、上行 bus_tick 拉取、即时通道 gui.post、
+// 视图注册表、键盘保留键入口。本卡只落两个骨架件：
+//   1. 视图注册表（名字 → 统一协议各函数名；G2 起各视图真注册）；
+//   2. bus_tick 定时器（30ms 节拍——G0 只演示：驱动状态栏文本；数据面拉取 G2 接入）。
+// 铁律（C8）：本模块全部函数只在主线程调用（mainloop 派发的 handler / 定时器）。
+
+use gui
+
+var dict VIEWS = dict_new()
+var int TICK = 0
+var int STATUS_LBL = 0
+
+// 统一视图协议（docs/02 §3）：各参数为函数名字符串，空串 = 未实现。
+// G0 只存名字（机制占位）；G2 起 bus_tick 按注册表调 refresh。
+function bus_register_view(name, build_fn, refresh_fn, on_show_fn, on_hide_fn, on_reserve_key_fn) :
+{
+    var dict v = dict_new()
+    dict_set(v, `build`, build_fn)
+    dict_set(v, `refresh`, refresh_fn)
+    dict_set(v, `on_show`, on_show_fn)
+    dict_set(v, `on_hide`, on_hide_fn)
+    dict_set(v, `on_reserve_key`, on_reserve_key_fn)
+    dict_set(VIEWS, name, v)
+}
+
+function bus_view_count() :
+{
+    return dict_size(VIEWS)
+}
+
+// 状态栏文本入口（G2 起由 bus_tick 按快照真值拼装；G0 骨架显示 tick 心跳）
+function bus_set_status(text) :
+{
+    if (STATUS_LBL != 0) {
+        gui.set_text(STATUS_LBL, text)
+    }
+}
+
+function bus_tick(ev) :
+{
+    TICK = TICK + 1
+    gui.set_text(STATUS_LBL, `未连接 · —   |   bus tick ` + to_string(TICK))
+}
+
+function bus_start(status_lbl) :
+{
+    STATUS_LBL = status_lbl
+    gui.every(500, `bus_tick`)
+}
+
+// G0 自检用只读访问器
+function bus_tick_count() :
+{
+    return TICK
+}

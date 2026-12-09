@@ -1,0 +1,827 @@
+// config.tb — L2 配置文件与 CLI 解析（docs/02 §10）
+//
+// ~/.myssh/config.json（json 插件，全项目唯一保留的 plugin_load）+ CLI 解析 + ~ 展开。
+// 优先级：CLI 显式参数 > 命中别名条目 > defaults。口令不经 CLI（仅 publickey 失败回退时经 auth_prompt 交互）。
+// 校验：未知字段忽略并警告；escape_key 非法回退默认；servers 条目缺 host 报配置错误；首次运行写示例文件。
+
+plugin_load(`json`)
+
+// ==================== 平台 / 路径 ====================
+
+function config_byte_str(n) :
+{
+    var list l = list_new()
+    list_push(l, n)
+    return stream_to_str(list_to_stream(l))
+}
+
+// config_current_user：当前 OS 用户名
+function config_current_user() :
+{
+    if (get_os() == `windows`) {
+        return env_get(`USERNAME`)
+    }
+    return env_get(`USER`)
+}
+
+// config_home：用户主目录（HOME / USERPROFILE；均空回退当前目录）
+function config_home() :
+{
+    var string h = ``
+    if (get_os() == `windows`) {
+        h = env_get(`USERPROFILE`)
+    } else {
+        h = env_get(`HOME`)
+    }
+    if (h == ``) {
+        return `.`
+    }
+    return h
+}
+
+// config_expand：展开前导 `~`（后跟 `/` 或 `\`）为主目录
+function config_expand(path) :
+{
+    var string p = to_string(path)
+    var int n = str_byte_len(p)
+    if (n == 0) {
+        return p
+    }
+    var stream bs = str_to_stream(p)
+    if (stream_get(bs, 0) != 126) {
+        return p
+    }
+    if (n == 1) {
+        return config_home()
+    }
+    var int c1 = stream_get(bs, 1)
+    if (c1 == 47 || c1 == 92) {
+        return config_home() + `/` + str_sub(p, 2, str_len(p) - 2)
+    }
+    return p
+}
+
+// config_dir_of：取路径的目录部分（最后一个 / 或 \ 之前）
+function config_dir_of(path) :
+{
+    var stream bs = str_to_stream(path)
+    var int n = stream_size(bs)
+    var int i = n - 1
+    while (i >= 0) {
+        var int c = stream_get(bs, i)
+        if (c == 47 || c == 92) {
+            return str_sub(path, 0, i)
+        }
+        i = i - 1
+    }
+    return ``
+}
+
+function config_default_path() :
+{
+    return config_home() + `/.myssh/config.json`
+}
+
+function config_warn(msg) :
+{
+    print(`myssh: 警告: ` + to_string(msg))
+    return 1
+}
+
+// ==================== 默认值 / 示例 ====================
+
+function config_defaults() :
+{
+    var dict d = dict_new()
+    dict_set(d, `port`, 22)
+    dict_set(d, `identity`, `~/.ssh/id_ed25519`)
+    dict_set(d, `escape_key`, `ctrl+]`)
+    dict_set(d, `ssh_keepalive_sec`, 30)
+    dict_set(d, `agent_heartbeat_sec`, 15)
+    dict_set(d, `transfer_pipeline`, 64)
+    dict_set(d, `part_suffix`, `.part`)
+    return d
+}
+
+function config_example_dict() :
+{
+    var dict entry = dict_new()
+    dict_set(entry, `host`, `192.168.1.10`)
+    dict_set(entry, `user`, `deploy`)
+    dict_set(entry, `port`, 22)
+    dict_set(entry, `identity`, `~/.ssh/id_ed25519`)
+    var dict servers = dict_new()
+    dict_set(servers, `ubuntu`, entry)
+    var dict root = dict_new()
+    dict_set(root, `servers`, servers)
+    dict_set(root, `defaults`, config_defaults())
+    return root
+}
+
+// config_write_example：确保目录存在并写出示例 config.json
+function config_write_example(path) :
+{
+    var string dir = config_dir_of(path)
+    if (dir != `` && dir_exists(dir) == 0) {
+        dir_create(dir)
+    }
+    file_write(path, json_stringify(config_example_dict(), 2))
+    return 1
+}
+
+// config_merge_defaults：把 override 中的已知键并入 dfl；未知键忽略并警告
+function config_merge_defaults(dfl, override) :
+{
+    var list keys = str_split(dict_keys(override), `,`)
+    var int i = 0
+    while (i < list_size(keys)) {
+        var string k = to_string(list_get(keys, i))
+        if (k != ``) {
+            if (dict_has(dfl, k)) {
+                dict_set(dfl, k, dict_get(override, k))
+            } else {
+                config_warn(`未知 defaults 字段 ` + k + `，已忽略`)
+            }
+        }
+        i = i + 1
+    }
+    return dfl
+}
+
+// config_load_file：读取 + json 解析 + 顶层校验；不存在 → 写示例并返回空
+function config_load_file(path) :
+{
+    if (file_exists(path) == 0) {
+        config_write_example(path)
+        return dict_new()
+    }
+    var string text = file_read(path)
+    var any parsed = json_parse(text)
+    if (type_of(parsed) != `dict`) {
+        config_warn(`配置文件解析失败或非对象 ` + path + `，使用默认值`)
+        return dict_new()
+    }
+    var list keys = str_split(dict_keys(parsed), `,`)
+    var int i = 0
+    while (i < list_size(keys)) {
+        var string k = to_string(list_get(keys, i))
+        if (k != `` && k != `servers` && k != `defaults`) {
+            config_warn(`未知配置字段 ` + k + `，已忽略`)
+        }
+        i = i + 1
+    }
+    return parsed
+}
+
+// ==================== escape_key 校验 ====================
+
+// config_escape_byte：合法 escape_key → 单字节值；非法 → -1
+//   ctrl+space=0x00、ctrl+^=0x1E(30)、ctrl+]=0x1D(29)、ctrl+\=0x1C(28)
+function config_escape_byte(name) :
+{
+    var string nm = to_string(name)
+    if (nm == `ctrl+space`) {
+        return 0
+    }
+    if (nm == `ctrl+^`) {
+        return 30
+    }
+    if (nm == `ctrl+]`) {
+        return 29
+    }
+    if (nm == `ctrl+` + config_byte_str(92)) {
+        return 28
+    }
+    return -1
+}
+
+// ==================== CLI 解析 ====================
+
+function config_fwd(ftype, spec) :
+{
+    var dict f = dict_new()
+    dict_set(f, `type`, to_string(ftype))
+    dict_set(f, `spec`, to_string(spec))
+    return f
+}
+
+// config_parse_cli(argv) → dict {target?, port?, identity?, config_path?, verbose?, forwards:list}
+function config_parse_cli(argv) :
+{
+    var dict cli = dict_new()
+    var list fwd = list_new()
+    var int n = list_size(argv)
+    var int i = 0
+    while (i < n) {
+        var string a = to_string(list_get(argv, i))
+        var int step = 1
+        if (a == `-p` && i + 1 < n) {
+            dict_set(cli, `port`, str_to_int(to_string(list_get(argv, i + 1))))
+            step = 2
+        }
+        if (a == `-i` && i + 1 < n) {
+            dict_set(cli, `identity`, to_string(list_get(argv, i + 1)))
+            step = 2
+        }
+        if (a == `--config` && i + 1 < n) {
+            dict_set(cli, `config_path`, to_string(list_get(argv, i + 1)))
+            step = 2
+        }
+        if (a == `-L` && i + 1 < n) {
+            list_push(fwd, config_fwd(`L`, to_string(list_get(argv, i + 1))))
+            step = 2
+        }
+        if (a == `-R` && i + 1 < n) {
+            list_push(fwd, config_fwd(`R`, to_string(list_get(argv, i + 1))))
+            step = 2
+        }
+        if (a == `-D` && i + 1 < n) {
+            list_push(fwd, config_fwd(`D`, to_string(list_get(argv, i + 1))))
+            step = 2
+        }
+        if (a == `-v`) {
+            dict_set(cli, `verbose`, 1)
+        }
+        if (step == 1 && str_starts_with(a, `-`) == 0) {
+            if (dict_has(cli, `target`) == false) {
+                dict_set(cli, `target`, a)
+            }
+        }
+        i = i + step
+    }
+    dict_set(cli, `forwards`, fwd)
+    return cli
+}
+
+// ==================== cfg 组装（config_load / config_load_named 共用）====================
+
+// config_build_cfg：由已解析的连接要素组装 cfg dict（escape_key 校验 + 全字段）。
+//   password / key_passphrase 为空串则不写入 cfg（conn 侧据 dict_has 判定是否使用）。
+function config_build_cfg(host, user, port, identity, alias, forwards, dfl, cfg_path, verbose, servers, password, key_passphrase) :
+{
+    // escape_key 校验
+    var string esc = to_string(dict_get(dfl, `escape_key`))
+    var int eb = config_escape_byte(esc)
+    if (eb < 0) {
+        config_warn(`escape_key 非法值 ` + esc + `，回退默认 ctrl+]`)
+        esc = `ctrl+]`
+        eb = 29
+    }
+    var dict cfg = dict_new()
+    dict_set(cfg, `host`, host)
+    dict_set(cfg, `user`, user)
+    dict_set(cfg, `port`, port)
+    dict_set(cfg, `identity`, identity)
+    dict_set(cfg, `forwards`, forwards)
+    dict_set(cfg, `config_path`, cfg_path)
+    dict_set(cfg, `alias`, alias)
+    dict_set(cfg, `escape_key`, esc)
+    dict_set(cfg, `escape_byte`, eb)
+    dict_set(cfg, `ssh_keepalive_sec`, dict_get(dfl, `ssh_keepalive_sec`))
+    dict_set(cfg, `agent_heartbeat_sec`, dict_get(dfl, `agent_heartbeat_sec`))
+    dict_set(cfg, `transfer_pipeline`, dict_get(dfl, `transfer_pipeline`))
+    dict_set(cfg, `part_suffix`, to_string(dict_get(dfl, `part_suffix`)))
+    dict_set(cfg, `verbose`, verbose)
+    dict_set(cfg, `servers`, servers)
+    if (str_byte_len(to_string(password)) > 0) {
+        dict_set(cfg, `password`, to_string(password))
+    }
+    if (str_byte_len(to_string(key_passphrase)) > 0) {
+        dict_set(cfg, `key_passphrase`, to_string(key_passphrase))
+    }
+    return cfg
+}
+
+// ==================== 主入口 ====================
+
+// config_load(argv) → dict cfg（合并解析结果）；致命配置错误 throw
+function config_load(argv) :
+{
+    var dict cli = config_parse_cli(argv)
+    var string cfg_path = config_default_path()
+    if (dict_has(cli, `config_path`)) {
+        cfg_path = config_expand(to_string(dict_get(cli, `config_path`)))
+    }
+    var dict raw = config_load_file(cfg_path)
+    var dict servers = dict_new()
+    if (dict_has(raw, `servers`)) {
+        var any sv = dict_get(raw, `servers`)
+        if (type_of(sv) == `dict`) {
+            servers = sv
+        }
+    }
+    var dict dfl = config_defaults()
+    if (dict_has(raw, `defaults`)) {
+        var any dv = dict_get(raw, `defaults`)
+        if (type_of(dv) == `dict`) {
+            config_merge_defaults(dfl, dv)
+        }
+    }
+    // 目标解析 [user@]host / 别名
+    var string target = ``
+    if (dict_has(cli, `target`)) {
+        target = to_string(dict_get(cli, `target`))
+    }
+    var string user = ``
+    var string host = target
+    var int at = str_find(target, `@`)
+    if (at >= 0) {
+        user = str_sub(target, 0, at)
+        host = str_sub(target, at + 1, str_len(target) - at - 1)
+    }
+    var int port = dict_get(dfl, `port`)
+    var string identity = config_expand(to_string(dict_get(dfl, `identity`)))
+    var string password = ``
+    var string key_passphrase = ``
+    // 别名解析（CLI > 别名条目 > defaults）
+    var string alias = ``
+    if (host != `` && dict_has(servers, host)) {
+        alias = host
+        var any ev = dict_get(servers, host)
+        if (type_of(ev) != `dict`) {
+            throw `配置错误：servers.` + host + ` 不是对象`
+        }
+        var dict entry = ev
+        if (dict_has(entry, `host`) == false) {
+            throw `配置错误：servers.` + host + ` 缺少 host 字段`
+        }
+        host = to_string(dict_get(entry, `host`))
+        if (user == `` && dict_has(entry, `user`)) {
+            user = to_string(dict_get(entry, `user`))
+        }
+        if (dict_has(cli, `port`) == false && dict_has(entry, `port`)) {
+            port = dict_get(entry, `port`)
+        }
+        if (dict_has(cli, `identity`) == false && dict_has(entry, `identity`)) {
+            identity = config_expand(to_string(dict_get(entry, `identity`)))
+        }
+        if (dict_has(entry, `password`)) {
+            password = to_string(dict_get(entry, `password`))
+        }
+        if (dict_has(entry, `key_passphrase`)) {
+            key_passphrase = to_string(dict_get(entry, `key_passphrase`))
+        }
+    }
+    // CLI 显式覆盖
+    if (dict_has(cli, `port`)) {
+        port = dict_get(cli, `port`)
+    }
+    if (dict_has(cli, `identity`)) {
+        identity = config_expand(to_string(dict_get(cli, `identity`)))
+    }
+    if (user == ``) {
+        user = config_current_user()
+    }
+    if (host == ``) {
+        throw `配置错误：缺少目标 host（用法：myssh [user@]host [-p port] [-i identity]）`
+    }
+    if (port <= 0 || port > 65535) {
+        config_warn(`端口非法 ` + to_string(port) + `，回退 22`)
+        port = 22
+    }
+    var int verbose = 0
+    if (dict_has(cli, `verbose`)) {
+        verbose = dict_get(cli, `verbose`)
+    }
+    return config_build_cfg(host, user, port, identity, alias, dict_get(cli, `forwards`), dfl, cfg_path, verbose, servers, password, key_passphrase)
+}
+
+// ==================== servers 表读写（连接管理器用）====================
+//
+// 无参数启动的连接管理器需列出/新增/删除已保存连接。与 config_load 不同，这里不写示例
+// 文件（config_read_root 缺失时返回空 servers），避免把示例 ubuntu 当成真连接展示。
+
+// config_read_root：读取并解析 config.json 全量根对象（不写示例）；缺失/损坏 → {servers:{}}
+function config_read_root(path) :
+{
+    var dict root = dict_new()
+    dict_set(root, `servers`, dict_new())
+    if (file_exists(path) == 0) {
+        return root
+    }
+    var any parsed = json_parse(file_read(path))
+    if (type_of(parsed) != `dict`) {
+        return root
+    }
+    return parsed
+}
+
+// config_write_root：确保目录存在并写出根对象（pretty 2 空格）
+function config_write_root(path, root) :
+{
+    var string dir = config_dir_of(path)
+    if (dir != `` && dir_exists(dir) == 0) {
+        dir_create(dir)
+    }
+    file_write(path, json_stringify(root, 2))
+    return 1
+}
+
+// config_root_servers：取 root.servers（dict 引用）；缺失/非对象 → 游离空 dict（不附着 root）
+function config_root_servers(root) :
+{
+    if (dict_has(root, `servers`) && type_of(dict_get(root, `servers`)) == `dict`) {
+        return dict_get(root, `servers`)
+    }
+    return dict_new()
+}
+
+// config_ensure_servers：取/建 root.servers（保证附着于 root，供写回）
+function config_ensure_servers(root) :
+{
+    if (dict_has(root, `servers`) == false || type_of(dict_get(root, `servers`)) != `dict`) {
+        dict_set(root, `servers`, dict_new())
+    }
+    return dict_get(root, `servers`)
+}
+
+// config_str_lt：字节序 a<b → 1 / 否 → 0（避免依赖字符串比较运算符）
+function config_str_lt(a, b) :
+{
+    var string x = to_string(a)
+    var string y = to_string(b)
+    var int n = str_len(x)
+    var int m = str_len(y)
+    var int lim = n
+    if (m < lim) {
+        lim = m
+    }
+    var int i = 0
+    while (i < lim) {
+        var int cx = ord(str_char_at(x, i))
+        var int cy = ord(str_char_at(y, i))
+        if (cx != cy) {
+            if (cx < cy) {
+                return 1
+            }
+            return 0
+        }
+        i = i + 1
+    }
+    if (n < m) {
+        return 1
+    }
+    return 0
+}
+
+// config_sort_names：插入排序按名升序（跳过空串）——保证列表光标映射跨帧稳定
+function config_sort_names(names) :
+{
+    var list out = list_new()
+    var int i = 0
+    while (i < list_size(names)) {
+        var string nm = to_string(list_get(names, i))
+        if (nm != ``) {
+            var int j = list_size(out)
+            while (j > 0 && config_str_lt(nm, to_string(list_get(out, j - 1))) == 1) {
+                j = j - 1
+            }
+            list_insert(out, j, nm)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// config_servers_list：servers 表 → 按名稳定排序的连接列表 list[dict{name,host,user,port,has_pw,identity,has_key}]
+function config_servers_list(path) :
+{
+    var dict root = config_read_root(path)
+    var dict servers = config_root_servers(root)
+    var list names = config_sort_names(str_split(dict_keys(servers), `,`))
+    var list out = list_new()
+    var int i = 0
+    while (i < list_size(names)) {
+        var string name = to_string(list_get(names, i))
+        var any ev = dict_get(servers, name)
+        if (type_of(ev) == `dict`) {
+            var dict e = dict_new()
+            dict_set(e, `name`, name)
+            dict_set(e, `host`, to_string(dict_get(ev, `host`)))
+            var string u = ``
+            if (dict_has(ev, `user`)) {
+                u = to_string(dict_get(ev, `user`))
+            }
+            dict_set(e, `user`, u)
+            var int p = 22
+            if (dict_has(ev, `port`)) {
+                p = to_int(dict_get(ev, `port`))
+            }
+            dict_set(e, `port`, p)
+            var int hp = 0
+            if (dict_has(ev, `password`) && str_byte_len(to_string(dict_get(ev, `password`))) > 0) {
+                hp = 1
+            }
+            dict_set(e, `has_pw`, hp)
+            var string idn = ``
+            if (dict_has(ev, `identity`)) {
+                idn = to_string(dict_get(ev, `identity`))
+            }
+            dict_set(e, `identity`, idn)
+            var int hk = 0
+            if (str_byte_len(idn) > 0) {
+                hk = 1
+            }
+            dict_set(e, `has_key`, hk)
+            list_push(out, e)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// config_save_server：写入/覆盖一条 servers.<name>（host/user/port/password/identity/key_passphrase）并落盘。
+//   identity / password / key_passphrase 为空则不写入对应键（避免落空字段）。
+function config_save_server(path, name, host, user, port, password, identity, key_passphrase) :
+{
+    var dict root = config_read_root(path)
+    var dict servers = config_ensure_servers(root)
+    var dict entry = dict_new()
+    dict_set(entry, `host`, to_string(host))
+    if (str_byte_len(to_string(user)) > 0) {
+        dict_set(entry, `user`, to_string(user))
+    }
+    dict_set(entry, `port`, to_int(port))
+    if (str_byte_len(to_string(password)) > 0) {
+        dict_set(entry, `password`, to_string(password))
+    }
+    if (str_byte_len(to_string(identity)) > 0) {
+        dict_set(entry, `identity`, to_string(identity))
+    }
+    if (str_byte_len(to_string(key_passphrase)) > 0) {
+        dict_set(entry, `key_passphrase`, to_string(key_passphrase))
+    }
+    dict_set(servers, to_string(name), entry)
+    return config_write_root(path, root)
+}
+
+// config_delete_server：删除 servers.<name> 并落盘；不存在 → 0 / 已删 → 1
+function config_delete_server(path, name) :
+{
+    var dict root = config_read_root(path)
+    var dict servers = config_root_servers(root)
+    if (dict_has(servers, to_string(name)) == false) {
+        return 0
+    }
+    dict_remove(servers, to_string(name))
+    config_write_root(path, root)
+    return 1
+}
+
+// config_load_named：直接由 servers.<name> 条目组装 cfg（连接管理器选中后调用）。
+//   绕过 CLI [user@]host 解析，故名字含 @ / 前导 - 亦安全；缺条目或缺 host → throw。
+function config_load_named(path, name) :
+{
+    var dict root = config_read_root(path)
+    var dict servers = config_root_servers(root)
+    if (dict_has(servers, to_string(name)) == false) {
+        throw `配置错误：未找到连接 ` + to_string(name)
+    }
+    var any ev = dict_get(servers, to_string(name))
+    if (type_of(ev) != `dict`) {
+        throw `配置错误：servers.` + to_string(name) + ` 不是对象`
+    }
+    var dict entry = ev
+    if (dict_has(entry, `host`) == false) {
+        throw `配置错误：servers.` + to_string(name) + ` 缺少 host 字段`
+    }
+    var dict dfl = config_defaults()
+    if (dict_has(root, `defaults`) && type_of(dict_get(root, `defaults`)) == `dict`) {
+        config_merge_defaults(dfl, dict_get(root, `defaults`))
+    }
+    var string host = to_string(dict_get(entry, `host`))
+    var string user = ``
+    if (dict_has(entry, `user`)) {
+        user = to_string(dict_get(entry, `user`))
+    }
+    if (user == ``) {
+        user = config_current_user()
+    }
+    var int port = to_int(dict_get(dfl, `port`))
+    if (dict_has(entry, `port`)) {
+        port = to_int(dict_get(entry, `port`))
+    }
+    if (port <= 0 || port > 65535) {
+        port = 22
+    }
+    var string identity = config_expand(to_string(dict_get(dfl, `identity`)))
+    if (dict_has(entry, `identity`)) {
+        identity = config_expand(to_string(dict_get(entry, `identity`)))
+    }
+    var string password = ``
+    if (dict_has(entry, `password`)) {
+        password = to_string(dict_get(entry, `password`))
+    }
+    var string key_passphrase = ``
+    if (dict_has(entry, `key_passphrase`)) {
+        key_passphrase = to_string(dict_get(entry, `key_passphrase`))
+    }
+    return config_build_cfg(host, user, port, identity, to_string(name), list_new(), dfl, path, 0, servers, password, key_passphrase)
+}
+
+// ==================== commands 表读写（Command tab 预设 + 自定义命令）====================
+//
+// ~/.myssh/commands.json：命令控制台保存的命令列表（{name,cmd} 数组）。首次缺失时以内置预设
+// 种子写入（对应原 RPC 白名单的 shell 命令串）；用户可增删并落盘。与 servers 表独立文件、
+// 独立读写，互不影响。执行由 view_command 经 shfs_run 走 SSH exec 通道，不经 agent/RPC。
+
+var string COMMANDS_PATH_OVERRIDE = ``
+
+// config_set_commands_path：覆盖命令列表文件路径（离线单测用；空串恢复默认）
+function config_set_commands_path(path) :
+{
+    COMMANDS_PATH_OVERRIDE = to_string(path)
+    return 0
+}
+
+function config_commands_path() :
+{
+    if (str_byte_len(COMMANDS_PATH_OVERRIDE) > 0) {
+        return COMMANDS_PATH_OVERRIDE
+    }
+    return config_home() + `/.myssh/commands.json`
+}
+
+// config_command_item：构造一条命令 {name,cmd}
+function config_command_item(name, cmd) :
+{
+    var dict d = dict_new()
+    dict_set(d, `name`, to_string(name))
+    dict_set(d, `cmd`, to_string(cmd))
+    return d
+}
+
+// config_commands_default：内置预设种子（name + shell 命令串；对应 agent.sh rpc_sh 白名单）
+function config_commands_default() :
+{
+    var list out = list_new()
+    list_push(out, config_command_item(`系统概览`, `uname -a; echo; uptime`))
+    list_push(out, config_command_item(`磁盘占用`, `df -P`))
+    list_push(out, config_command_item(`内存`, `free -m 2>/dev/null || cat /proc/meminfo`))
+    list_push(out, config_command_item(`监听端口`, `netstat -tlnp 2>/dev/null || ss -tlnp 2>/dev/null || echo no-listener`))
+    list_push(out, config_command_item(`进程 Top`, `ps aux 2>/dev/null | head -n 20 || ps -ef | head -n 20`))
+    return out
+}
+
+// config_commands_save：写出命令列表（pretty 2 空格）→ 1
+function config_commands_save(cmds) :
+{
+    var string path = config_commands_path()
+    var string dir = config_dir_of(path)
+    if (dir != `` && dir_exists(dir) == 0) {
+        dir_create(dir)
+    }
+    var list arr = list_new()
+    if (type_of(cmds) == `list`) {
+        var int i = 0
+        while (i < list_size(cmds)) {
+            var any e = list_get(cmds, i)
+            if (type_of(e) == `dict`) {
+                list_push(arr, config_command_item(dict_get(e, `name`), dict_get(e, `cmd`)))
+            }
+            i = i + 1
+        }
+    }
+    var dict root = dict_new()
+    dict_set(root, `commands`, arr)
+    file_write(path, json_stringify(root, 2))
+    return 1
+}
+
+// config_commands_load：读取命令列表 list[{name,cmd}]；文件缺失 → 写种子并返回；
+//   损坏/无 commands → 返回预设（不覆盖既有文件）。
+function config_commands_load() :
+{
+    var string path = config_commands_path()
+    if (file_exists(path) == 0) {
+        var list seed = config_commands_default()
+        config_commands_save(seed)
+        return seed
+    }
+    var any parsed = json_parse(file_read(path))
+    if (type_of(parsed) != `dict`) {
+        return config_commands_default()
+    }
+    var any cv = dict_get(parsed, `commands`)
+    if (type_of(cv) != `list`) {
+        return config_commands_default()
+    }
+    var list out = list_new()
+    var int i = 0
+    while (i < list_size(cv)) {
+        var any e = list_get(cv, i)
+        if (type_of(e) == `dict` && dict_has(e, `cmd`)) {
+            var string cmd = to_string(dict_get(e, `cmd`))
+            if (str_byte_len(cmd) > 0) {
+                var string nm = ``
+                if (dict_has(e, `name`)) {
+                    nm = to_string(dict_get(e, `name`))
+                }
+                list_push(out, config_command_item(nm, cmd))
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// ==================== mirror 表读写（Mirror tab 按主机持久化同步模式 + 目录映射）====================
+//
+// ~/.myssh/mirror.json：{"mirror":{"<host>":{local_dir,remote_dir,sync_mode}}}。与 servers/commands
+// 独立文件、独立读写，互不影响。key 为连接主机地址（main 注入的 CFG.host），使不同主机各自记住
+// 上次的本地/远端目录与同步方向模式。首次缺失返回空表（不写种子，避免污染）。
+
+var string MIRROR_PATH_OVERRIDE = ``
+
+// config_set_mirror_path：覆盖 mirror 文件路径（离线单测用；空串恢复默认）
+function config_set_mirror_path(path) :
+{
+    MIRROR_PATH_OVERRIDE = to_string(path)
+    return 0
+}
+
+function config_mirror_path() :
+{
+    if (str_byte_len(MIRROR_PATH_OVERRIDE) > 0) {
+        return MIRROR_PATH_OVERRIDE
+    }
+    return config_home() + `/.myssh/mirror.json`
+}
+
+// config_mirror_load_all：读取全量 host→设置 map（dict 引用）；缺失/损坏 → 空 dict（不写盘）
+function config_mirror_load_all() :
+{
+    var string path = config_mirror_path()
+    if (file_exists(path) == 0) {
+        return dict_new()
+    }
+    var any parsed = json_parse(file_read(path))
+    if (type_of(parsed) != `dict`) {
+        return dict_new()
+    }
+    var any mv = dict_get(parsed, `mirror`)
+    if (type_of(mv) != `dict`) {
+        return dict_new()
+    }
+    return mv
+}
+
+// config_mirror_save：写入/覆盖某 host 的同步设置（local_dir/remote_dir/sync_mode）并落盘 → 1。
+//   保留文件中其它 host 条目与未知顶层键（读改写）。
+function config_mirror_save(host, local_dir, remote_dir, sync_mode) :
+{
+    var string path = config_mirror_path()
+    var string dir = config_dir_of(path)
+    if (dir != `` && dir_exists(dir) == 0) {
+        dir_create(dir)
+    }
+    var dict root = dict_new()
+    if (file_exists(path) == 1) {
+        var any parsed = json_parse(file_read(path))
+        if (type_of(parsed) == `dict`) {
+            root = parsed
+        }
+    }
+    var dict mirror = dict_new()
+    if (dict_has(root, `mirror`) && type_of(dict_get(root, `mirror`)) == `dict`) {
+        mirror = dict_get(root, `mirror`)
+    }
+    var dict e = dict_new()
+    dict_set(e, `local_dir`, to_string(local_dir))
+    dict_set(e, `remote_dir`, to_string(remote_dir))
+    dict_set(e, `sync_mode`, to_int(sync_mode))
+    dict_set(mirror, to_string(host), e)
+    dict_set(root, `mirror`, mirror)
+    file_write(path, json_stringify(root, 2))
+    return 1
+}
+
+// config_mirror_get(host) → dict{found,local_dir,remote_dir,sync_mode}；未找到 → found=0 + 空默认。
+function config_mirror_get(host) :
+{
+    var dict out = dict_new()
+    dict_set(out, `found`, 0)
+    dict_set(out, `local_dir`, ``)
+    dict_set(out, `remote_dir`, ``)
+    dict_set(out, `sync_mode`, 0)
+    var dict mirror = config_mirror_load_all()
+    var string h = to_string(host)
+    if (dict_has(mirror, h) == false) {
+        return out
+    }
+    var any ev = dict_get(mirror, h)
+    if (type_of(ev) != `dict`) {
+        return out
+    }
+    dict_set(out, `found`, 1)
+    if (dict_has(ev, `local_dir`)) {
+        dict_set(out, `local_dir`, to_string(dict_get(ev, `local_dir`)))
+    }
+    if (dict_has(ev, `remote_dir`)) {
+        dict_set(out, `remote_dir`, to_string(dict_get(ev, `remote_dir`)))
+    }
+    if (dict_has(ev, `sync_mode`)) {
+        dict_set(out, `sync_mode`, to_int(dict_get(ev, `sync_mode`)))
+    }
+    return out
+}

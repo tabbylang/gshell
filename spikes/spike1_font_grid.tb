@@ -1,0 +1,225 @@
+// spike1_font_grid.tb — G0 尖峰①：等宽字体链下 textarea 网格对齐达标性（N1/R1/ADR-3）
+//
+// 运行（多档对照；TABBY_GUI_FONT 把指定字体顶到回退链首——它决定拉丁字形与行高）：
+//   SDL_VIDEO_DRIVER=offscreen D:/GitHub/Tabby/bin/vm.exe spikes/spike1_font_grid.tb spikes/out/spike1_default.png default
+//   SDL_VIDEO_DRIVER=offscreen TABBY_GUI_FONT=C:\Windows\Fonts\consola.ttf D:/GitHub/Tabby/bin/vm.exe spikes/spike1_font_grid.tb spikes/out/spike1_mono.png consola
+//   SDL_VIDEO_DRIVER=offscreen TABBY_GUI_FONT=C:\Windows\Fonts\CascadiaMono.ttf D:/GitHub/Tabby/bin/vm.exe spikes/spike1_font_grid.tb spikes/out/spike1_cascadia.png cascadia
+//
+// 行布局（0 起；每行一个测试，行数精确）：
+//   0 MMMM×20   1 MMMM×19   2 iiii×20（①等宽判定：20i 右缘 vs 20M 右缘，容差 6px）
+//   3 ┌───┬───┐ 4 │   │   │ 5 └───┴───┘（②制表符三行右缘一致，容差 6px）
+//   6 中×8    7 MMMM×8（③报告：CJK 行墨迹宽 / 8M 参照行墨迹宽——等宽链下期望 ≈2.0）
+//   8 áb́×4（8 簇，含组合附加符）（④报告：右缘 vs 8M 参照，期望相等）
+//   9 😀x×4（⑦报告，非门禁）
+//  10 MMMM（前 4 字符 tag 红——⑤像素可辨）
+// 判定输出 + 截图存 spikes/out/ 供目视。
+
+use gui
+
+var string OUT = ``
+var string FONT_DESC = ``
+
+var int W = 0
+var int T = 0
+
+var int PASS = 0
+var int FAIL = 0
+
+function ck(name, cond) :
+{
+    if (cond) {
+        PASS = PASS + 1
+        print(`  ok    ` + name)
+    } else {
+        FAIL = FAIL + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+// ---- 像素工具 ----
+var int IMG = 0
+var int PXW = 0
+var int PXH = 0
+var any PXP = null
+var int RH = 0
+var int TOPY = 0
+
+function px_at(x, y) :
+{
+    var int i = (y * PXW + x) * 4
+    var list out = list_new()
+    list_push(out, stream_get(PXP, i))
+    list_push(out, stream_get(PXP, i + 1))
+    list_push(out, stream_get(PXP, i + 2))
+    return out
+}
+
+function is_ink(c) :
+{
+    var int r = to_int(list_get(c, 0))
+    var int g = to_int(list_get(c, 1))
+    var int b = to_int(list_get(c, 2))
+    return !(r > 200 && g > 200 && b > 200)
+}
+
+// 第 line 行行高带内的墨迹 [左缘, 右缘]（列墨迹像素数≥1——抗锯齿下最稳的阈值）
+function scan_line(line) :
+{
+    var int y0 = TOPY + line * RH
+    var int y1 = y0 + RH
+    if (y1 >= PXH) {
+        var list nf = list_new()
+        list_push(nf, -1)
+        list_push(nf, -1)
+        return nf
+    }
+    var int left = -1
+    var int right = -1
+    var int y = y0
+    while (y < y1) {
+        var int x = 3
+        while (x < PXW - 3) {
+            if (is_ink(px_at(x, y))) {
+                if (left < 0 || x < left) {
+                    left = x
+                }
+                if (x > right) {
+                    right = x
+                }
+            }
+            x = x + 1
+        }
+        y = y + 1
+    }
+    var list out = list_new()
+    list_push(out, left)
+    list_push(out, right)
+    return out
+}
+
+// 全图「文字带」顶：y≥12 起首个墨迹列数≥4 的行（返回该 y 作为行带起点）
+function find_text_top() :
+{
+    var int y = 12
+    while (y < PXH - RH * 12) {
+        var int cnt = 0
+        var int x = 3
+        while (x < PXW - 3) {
+            if (is_ink(px_at(x, y))) {
+                cnt = cnt + 1
+            }
+            x = x + 1
+        }
+        if (cnt >= 4) {
+            return y - 2
+        }
+        y = y + 1
+    }
+    return 12
+}
+
+// ==================== 主流程 ====================
+
+var list args = args()
+if (list_size(args) > 0) {
+    OUT = to_string(list_get(args, 0))
+}
+if (list_size(args) > 1) {
+    FONT_DESC = to_string(list_get(args, 1))
+}
+
+var any info0 = gui.info()
+print(`font chain head: ` + to_string(list_get(dict_get(info0, `fonts`), 0)) + ` …`)
+dir_create(`spikes/out`)
+
+// ⑥ font_add 通道（追加链尾；ASCII 取链首，不影响①②判定）
+var int fa = to_int(gui.font_add(`C:\\Windows\\Fonts\\DejaVuSansMono_0.ttf`))
+ck(`⑥ font_add 通道可用`, fa == 1)
+
+W = gui.window(`spike1 ` + FONT_DESC, 1000, 600)
+T = gui.textarea(W, width: 60, height: 14, wrap: `none`, scrollbar: false)
+gui.pack(T, fill: `both`, expand: true)
+gui.describe(T, name: `grid`)
+RH = to_int(gui.get(T, `row_height`))
+print(`row_height=` + to_string(RH))
+ck(`行高统一（row_height>0）`, RH > 0)
+
+gui.text_insert(T, -1, `MMMMMMMMMMMMMMMMMMMM\nMMMMMMMMMMMMMMMMM\niiiiiiiiiiiiiiiiiiii\n┌───┬───┐\n│   │   │\n└───┴───┘\n中中中中中中中中\nMMMMMMMM\náb́áb́áb́áb\n😀x😀x😀x😀x\nMMMM`)
+var int p0 = to_int(gui.text_index(T, 10))
+var any tid = gui.text_tag(T, p0, p0 + 4, fg: `#ff0000`)
+ck(`text_tag 返回 id（接口层）`, tid != null && type_of(tid) != `notfound`)
+gui.update(400)
+
+var stream png = gui.snapshot(W)
+IMG = gui.image_data(png)
+PXW = to_int(gui.image_get(IMG, `width`))
+PXH = to_int(gui.image_get(IMG, `height`))
+PXP = gui.image_pixels(IMG)
+TOPY = find_text_top()
+print(`png=` + to_string(PXW) + `x` + to_string(PXH) + ` TOPY=` + to_string(TOPY))
+
+// —— ① 等宽判定（硬）——
+var list m20 = scan_line(0)
+var list m19 = scan_line(1)
+var list i20 = scan_line(2)
+print(`① 20M=[` + to_string(list_get(m20, 0)) + ` ` + to_string(list_get(m20, 1)) + `] 19M=[` + to_string(list_get(m19, 0)) + ` ` + to_string(list_get(m19, 1)) + `] 20i=[` + to_string(list_get(i20, 0)) + ` ` + to_string(list_get(i20, 1)) + `]`)
+var int dmono = to_int(list_get(i20, 1)) - to_int(list_get(m20, 1))
+if (dmono < 0) {
+    dmono = 0 - dmono
+}
+var int mono_ok = 0
+if (dmono <= 6) {
+    mono_ok = 1
+}
+ck(`① 等宽成立（20i 右缘≈20M 右缘，容差 6px）`, mono_ok == 1)
+
+// —— ② 制表符网格（硬）——
+var list g1 = scan_line(3)
+var list g2 = scan_line(4)
+var list g3 = scan_line(5)
+print(`② 制表行: [` + to_string(list_get(g1, 0)) + ` ` + to_string(list_get(g1, 1)) + `] [` + to_string(list_get(g2, 0)) + ` ` + to_string(list_get(g2, 1)) + `] [` + to_string(list_get(g3, 0)) + ` ` + to_string(list_get(g3, 1)) + `]`)
+var int r0 = to_int(list_get(g1, 1))
+var int d1 = to_int(list_get(g2, 1)) - r0
+var int d2 = to_int(list_get(g3, 1)) - r0
+if (d1 < 0) {
+    d1 = 0 - d1
+}
+if (d2 < 0) {
+    d2 = 0 - d2
+}
+ck(`② 制表符三行右缘一致（笔画对齐，容差 6px）`, r0 > 0 && d1 <= 6 && d2 <= 6)
+
+// —— ③④ 报告项（等宽链下期望值写明）——
+var list cn8 = scan_line(6)
+var list m8 = scan_line(7)
+var int cn8w = to_int(list_get(cn8, 1)) - to_int(list_get(cn8, 0))
+var int m8w = to_int(list_get(m8, 1)) - to_int(list_get(m8, 0))
+print(`③ CJK 墨迹宽=` + to_string(cn8w) + ` / 8M 参照宽=` + to_string(m8w) + ` → 比值=` + to_string(cn8w * 100 / (m8w + 1)) + `%（等宽链期望 ≈200%）`)
+var list comb = scan_line(8)
+print(`④ 组合附加符行=[` + to_string(list_get(comb, 0)) + ` ` + to_string(list_get(comb, 1)) + `] vs 8M 参照=[` + to_string(list_get(m8, 0)) + ` ` + to_string(list_get(m8, 1)) + `]（期望右缘相等）`)
+
+// —— ⑤ tag 红色像素（硬）——
+var int yy = TOPY + 10 * RH + RH / 2
+var int redx = -1
+var int x = 3
+while (x < PXW - 3 && redx < 0) {
+    var list c = px_at(x, yy)
+    if (to_int(list_get(c, 0)) > 150 && to_int(list_get(c, 1)) < 100 && to_int(list_get(c, 2)) < 100) {
+        redx = x
+    }
+    x = x + 1
+}
+print(`⑤ tag 红像素 x=` + to_string(redx))
+ck(`⑤ text_tag 着色像素可辨（红）`, redx >= 0)
+
+// —— ⑦ emoji（报告）——
+var list lem = scan_line(9)
+print(`⑦ emoji 行=[` + to_string(list_get(lem, 0)) + ` ` + to_string(list_get(lem, 1)) + `]（彩色 emoji 走回退，宽度不保证——R7 由 vt 定值）`)
+
+if (OUT != ``) {
+    file_write_stream(OUT, png)
+    print(`saved ` + OUT)
+}
+
+print(``)
+print(`spike1 [` + FONT_DESC + `] 小结: PASS=` + to_string(PASS) + ` FAIL=` + to_string(FAIL))

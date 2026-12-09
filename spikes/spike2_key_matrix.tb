@@ -1,0 +1,240 @@
+// spike2_key_matrix.tb — G0 尖峰②：textarea/entry 按键事件到达性矩阵（实测）
+//
+// 运行：SDL_VIDEO_DRIVER=offscreen D:/GitHub/Tabby/bin/vm.exe spikes/spike2_key_matrix.tb
+// 问题（docs/00 N3/R2、docs/01 §6/§7、ADR-5）：焦点在输入控件（textarea=方案 A 渲染载体、
+// entry=输入天线）时，哪些键被控件吃掉、哪些以 `key` 事件到达绑定者/窗口 handler。
+// 本矩阵是 [01] §6 编码表与 [02] §5 路由层的实测依据（含 mods 位值标定）。
+
+use gui
+
+var int WIN_TA = 0
+var int WIN_EN = 0
+var int WIN_NF = 0
+var int TA = 0
+var int EN = 0
+
+var string HIT = ``        // 本探针收到的最高处理者：widget / win / 空=无
+var int EV_CHANGE = 0
+var int EV_SELECT = 0
+var int EV_SUBMIT = 0
+var int LAST_MODS = -1
+
+// 探针目标（probe 设置）
+var int P_WIN = 0
+var int P_W = 0
+
+function probe(key, mods) :
+{
+    HIT = ``
+    EV_CHANGE = 0
+    EV_SELECT = 0
+    EV_SUBMIT = 0
+    var string t0 = ``
+    var int c0 = -1
+    if (P_W != 0) {
+        t0 = gui.text(P_W)
+        c0 = to_int(gui.get(P_W, `caret`))
+        gui.focus(P_W)          // 每次重置焦点（Tab 类键会移焦）
+        gui.update(100)
+    }
+    gui.inject_key(P_WIN, key, mods)
+    gui.update(100)
+    var string effect = ``
+    if (P_W != 0 && gui.text(P_W) != t0) {
+        effect = effect + `文本变 `
+    }
+    if (P_W != 0 && to_int(gui.get(P_W, `caret`)) != c0) {
+        effect = effect + `光标动 `
+    }
+    if (EV_CHANGE > 0) {
+        effect = effect + `change `
+    }
+    if (EV_SELECT > 0) {
+        effect = effect + `select `
+    }
+    if (EV_SUBMIT > 0) {
+        effect = effect + `submit `
+    }
+    var string src = HIT
+    if (src == ``) {
+        src = `无`
+    }
+    if (mods == ``) {
+        mods = `-`
+    }
+    if (effect == ``) {
+        effect = `-`
+    }
+    print(`| ` + key + `+` + mods + ` | ` + src + ` | ` + effect + ` |`)
+}
+
+// —— 窗口 handler（key 事件到窗口的证据）——
+function winA_key(ev) :
+{
+    HIT = `win`
+    LAST_MODS = to_int(dict_get(ev, `mods`))
+}
+
+function winB_key(ev) :
+{
+    HIT = `win`
+    LAST_MODS = to_int(dict_get(ev, `mods`))
+}
+
+function winC_key(ev) :
+{
+    HIT = `win`
+    LAST_MODS = to_int(dict_get(ev, `mods`))
+}
+
+// —— 控件级 key handler（未吃掉的键先给控件自己的绑定）——
+function ta_key(ev) :
+{
+    HIT = `widget`
+    LAST_MODS = to_int(dict_get(ev, `mods`))
+}
+
+function en_key(ev) :
+{
+    HIT = `widget`
+    LAST_MODS = to_int(dict_get(ev, `mods`))
+}
+
+function ta_change(ev) :
+{
+    EV_CHANGE = EV_CHANGE + 1
+}
+
+function ta_select(ev) :
+{
+    EV_SELECT = EV_SELECT + 1
+}
+
+function en_change(ev) :
+{
+    EV_CHANGE = EV_CHANGE + 1
+}
+
+function en_submit(ev) :
+{
+    EV_SUBMIT = EV_SUBMIT + 1
+}
+
+// ==================== 建三个窗口 ====================
+
+// 窗口 A：只装 textarea（方案 A 渲染载体场景）
+WIN_TA = gui.window(`spike2-textarea`, 480, 320)
+TA = gui.textarea(WIN_TA, width: 40, height: 10, on_change: `ta_change`)
+gui.pack(TA, fill: `both`, expand: true)
+gui.on(TA, `key`, `ta_key`)
+gui.on(TA, `select`, `ta_select`)
+// 窗口 A 的窗口级 handler 也绑上——实测「控件没用掉 → 窗口」的分工
+gui.on(WIN_TA, `key`, `winA_key`)
+
+// 窗口 B：只装 entry（天线场景）
+WIN_EN = gui.window(`spike2-entry`, 480, 320)
+EN = gui.entry(WIN_EN, width: 24, on_change: `en_change`, command: `en_submit`)
+gui.pack(EN, pady: 8)
+gui.on(EN, `key`, `en_key`)
+gui.on(WIN_EN, `key`, `winB_key`)
+
+// 窗口 C：无可聚焦控件（无焦点基线）
+WIN_NF = gui.window(`spike2-nofocus`, 320, 200)
+gui.label(WIN_NF, `no focusable widget`)
+gui.on(WIN_NF, `key`, `winC_key`)
+
+gui.update(100)
+
+// —— mods 位值标定（窗口 C）——
+print(`== mods 位值标定（inject 写法 → 事件 mods 值，窗口 C）==`)
+P_WIN = WIN_NF
+P_W = 0
+var list mm = list_new()
+list_push(mm, ``)
+list_push(mm, `shift`)
+list_push(mm, `ctrl`)
+list_push(mm, `alt`)
+list_push(mm, `cmd`)
+list_push(mm, `primary`)
+list_push(mm, `ctrl,shift`)
+for each (m in mm) {
+    HIT = ``
+    LAST_MODS = -1
+    gui.inject_key(WIN_NF, `F12`, m)
+    gui.update(100)
+    var string mname = m
+    if (mname == ``) {
+        mname = `(空)`
+    }
+    print(`  inject mods ` + mname + ` -> 事件 mods 值 = ` + to_string(LAST_MODS))
+}
+// 事件 dict 的 mods 值直接读一次（无焦点窗口 handler 收到即有）——从窗口 C 的一个键打印原始值
+HIT = ``
+gui.inject_key(WIN_NF, `A`, `ctrl`)
+gui.update(100)
+
+// —— 场景 A：焦点在 textarea ——
+print(``)
+print(`== 场景 A：焦点在 textarea（窗口 A）==`)
+print(`| 键+修饰 | 到达 | 控件效果 |`)
+P_WIN = WIN_TA
+P_W = TA
+probe(`A`, ``)
+probe(`Space`, ``)
+probe(`Return`, ``)
+probe(`Backspace`, ``)
+probe(`Delete`, ``)
+probe(`Left`, ``)
+probe(`Right`, ``)
+probe(`Up`, ``)
+probe(`Down`, ``)
+probe(`Home`, ``)
+probe(`End`, ``)
+probe(`PageUp`, ``)
+probe(`PageDown`, ``)
+probe(`Insert`, ``)
+probe(`Tab`, ``)
+probe(`Tab`, `shift`)
+probe(`Tab`, `ctrl`)
+probe(`Escape`, ``)
+probe(`F1`, ``)
+probe(`F10`, ``)
+probe(`A`, `ctrl`)
+probe(`C`, `ctrl`)
+probe(`V`, `ctrl`)
+probe(`Z`, `ctrl`)
+probe(`A`, `ctrl,shift`)
+probe(`V`, `ctrl,shift`)
+probe(`I`, `ctrl,shift`)
+probe(`C`, `alt`)
+probe(`PageDown`, `ctrl`)
+probe(`PageUp`, `ctrl`)
+
+// —— 场景 B：焦点在 entry ——
+print(``)
+print(`== 场景 B：焦点在 entry（窗口 B）==`)
+print(`| 键+修饰 | 到达 | 控件效果 |`)
+P_WIN = WIN_EN
+P_W = EN
+probe(`A`, ``)
+probe(`Return`, ``)
+probe(`Tab`, ``)
+probe(`Escape`, ``)
+probe(`F1`, ``)
+probe(`A`, `ctrl`)
+probe(`C`, `ctrl`)
+probe(`V`, `ctrl`)
+
+// —— 场景 C：无焦点 ——
+print(``)
+print(`== 场景 C：无焦点（窗口 C，仅不可聚焦控件）==`)
+print(`| 键+修饰 | 到达 | 控件效果 |`)
+P_WIN = WIN_NF
+P_W = 0
+probe(`A`, ``)
+probe(`A`, `ctrl`)
+probe(`Tab`, ``)
+probe(`F1`, ``)
+
+print(``)
+print(`spike2 结束（矩阵直接读输出）`)

@@ -1,0 +1,133 @@
+// main.tb — gshell 入口 + 主窗口壳（G0 骨架）
+//
+// 本卡范围（docs/04 G0）：主窗口（六空 tab + 状态栏）、登录页占位、mainloop；
+// gui_bus 空壳（视图注册表 + bus_tick 骨架）在 gui_bus.tb。菜单栏、状态机切换、
+// 各视图本体在 G2/G6 落地。
+//
+// 运行（在 gshell 根目录；直跑与打包产物两条路等价）：
+//   目视：      vm.exe main.tb            （主页形态；登录页占位形态：vm.exe main.tb login）
+//   自检：      vm.exe main.tb selfcheck  （或打包产物跑同样的 selfcheck）
+//   selfcheck 断言：六 tab 数/标题 + 状态栏可见 + gui_bus 注册表/tick 工作，
+//   并存档截图 spikes/out/gshell_g0.png 供目视。
+
+use gui
+use gui_bus
+
+var int W = 0
+var int TABS = 0
+var int STATUS_LBL = 0
+var int SEL_TAB = -1
+
+var int PASS = 0
+var int FAIL = 0
+
+function ck(name, cond) :
+{
+    if (cond) {
+        PASS = PASS + 1
+        print(`  ok    ` + name)
+    } else {
+        FAIL = FAIL + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function on_tab_switch(ev) :
+{
+    // 用户切页路径；G2 起在此接 on_hide/on_show 焦点协议
+    SEL_TAB = to_int(dict_get(ev, `arg`))
+}
+
+function build_main_page() :
+{
+    TABS = gui.tabs(W, command: `on_tab_switch`)
+    var int p = gui.tab_add(TABS, `Shell`)
+    gui.pack(gui.label(p, `view_shell — 占位（G2 接通 vt）`), pady: 16)
+    p = gui.tab_add(TABS, `Files`)
+    gui.pack(gui.label(p, `view_files — 占位（G3）`), pady: 16)
+    p = gui.tab_add(TABS, `Tasks`)
+    gui.pack(gui.label(p, `view_tasks — 占位（G4）`), pady: 16)
+    p = gui.tab_add(TABS, `Ports`)
+    gui.pack(gui.label(p, `view_ports — 占位（G4）`), pady: 16)
+    p = gui.tab_add(TABS, `Mirror`)
+    gui.pack(gui.label(p, `view_mirror — 占位（G5）`), pady: 16)
+    p = gui.tab_add(TABS, `Command`)
+    gui.pack(gui.label(p, `view_command — 占位（G5）`), pady: 16)
+    gui.pack(TABS, fill: `both`, expand: true)
+}
+
+function build_login_placeholder() :
+{
+    gui.pack(gui.label(W, `登录页占位 — 连接管理器（G6：已存别名列表 + 新建表单 + 直连跳过登录页）`), pady: 24)
+}
+
+// ==================== 主流程 ====================
+
+var list ARGS = args()
+var string MODE = `main`
+if (list_size(ARGS) > 0) {
+    MODE = to_string(list_get(ARGS, 0))
+}
+
+W = gui.window(`gshell — G0 骨架`, 1024, 680)
+
+var int bar = gui.frame(W)
+gui.pack(bar, side: `bottom`, fill: `x`)
+STATUS_LBL = gui.label(bar, `未连接 · —`)
+gui.pack(STATUS_LBL, side: `left`, padx: 8, pady: 4)
+
+if (MODE == `login`) {
+    build_login_placeholder()
+} else {
+    build_main_page()
+}
+
+// 视图注册表（G0 只落机制与计数；G2 起各视图真注册统一协议函数名）
+gui_bus.bus_register_view(`view_shell`, ``, ``, ``, ``, ``)
+gui_bus.bus_register_view(`view_files`, ``, ``, ``, ``, ``)
+gui_bus.bus_register_view(`view_tasks`, ``, ``, ``, ``, ``)
+gui_bus.bus_register_view(`view_ports`, ``, ``, ``, ``, ``)
+gui_bus.bus_register_view(`view_mirror`, ``, ``, ``, ``, ``)
+gui_bus.bus_register_view(`view_command`, ``, ``, ``, ``, ``)
+gui_bus.bus_start(STATUS_LBL)
+
+if (MODE == `selfcheck`) {
+    // 有界轮询：update(timeout) 等「第一个」事件即返回——启动时窗口可能有杂项事件
+    // （窗口获得焦点会自动聚焦 Tab 顺序第一个可获得焦点控件 = tabs 标签行），
+    // 单次 update 不能保证轮到定时器，必须循环到 bus tick 真跑起来。
+    var int guard = 0
+    while (gui_bus.bus_tick_count() < 1 && guard < 6) {
+        gui.update(300)
+        guard = guard + 1
+    }
+    var any node = gui.tree(TABS, 0)
+    ck(`六标签页（count == 6）`, to_int(dict_get(node, `count`)) == 6)
+    var list expect = list_new()
+    list_push(expect, `Shell`)
+    list_push(expect, `Files`)
+    list_push(expect, `Tasks`)
+    list_push(expect, `Ports`)
+    list_push(expect, `Mirror`)
+    list_push(expect, `Command`)
+    var any items = dict_get(node, `items`)
+    var bool titles_ok = list_size(items) == 6
+    var int ti = 0
+    while (titles_ok && ti < 6) {
+        if (to_string(list_get(items, ti)) != to_string(list_get(expect, ti))) {
+            titles_ok = false
+        }
+        ti = ti + 1
+    }
+    ck(`tab 标题 == 六视图名`, titles_ok)
+    ck(`状态栏可见`, to_bool(gui.get(STATUS_LBL, `visible`)))
+    ck(`gui_bus 注册表 == 6`, gui_bus.bus_view_count() == 6)
+    ck(`bus tick 已运行（≥1）`, gui_bus.bus_tick_count() >= 1)
+    ck(`状态栏文本由 bus tick 驱动`, to_string(gui.text(STATUS_LBL)) == `未连接 · —   |   bus tick ` + to_string(gui_bus.bus_tick_count()))
+    var stream png = gui.snapshot(W)
+    ck(`snapshot 出 PNG`, stream_size(png) > 100 && stream_get(png, 1) == 80 && stream_get(png, 2) == 78 && stream_get(png, 3) == 71)
+    file_write_stream(`spikes/out/gshell_g0.png`, png)
+    print(``)
+    print(`gshell G0 自检小结: PASS=` + to_string(PASS) + ` FAIL=` + to_string(FAIL))
+} else {
+    gui.mainloop()
+}
