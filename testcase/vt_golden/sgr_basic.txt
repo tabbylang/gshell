@@ -1,0 +1,34 @@
+title:-
+cursor:0,24 visible=1
+modes:7 25 
+osc: fg=- bg=- cur=-
+pal:-
+screen:
+RED{p1;d;-} BLUE-BOLD{p4;d;b} REV{d;d;r} normal
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+scrollback:
+outq:
+-
+bell:0

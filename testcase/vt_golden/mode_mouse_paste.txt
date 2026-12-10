@@ -1,0 +1,34 @@
+title:-
+cursor:0,13 visible=0
+modes:7 1000 1006 2004 
+osc: fg=- bg=- cur=-
+pal:-
+screen:
+cursor-hidden
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+scrollback:
+outq:
+-
+bell:0

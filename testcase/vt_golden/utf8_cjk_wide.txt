@@ -1,0 +1,34 @@
+title:-
+cursor:0,16 visible=1
+modes:7 25 
+osc: fg=- bg=- cur=-
+pal:-
+screen:
+中文テスト한국어
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+scrollback:
+outq:
+-
+bell:0

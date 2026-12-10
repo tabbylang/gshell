@@ -1,0 +1,41 @@
+title:-
+cursor:23,60 visible=1
+modes:7 25 
+osc: fg=- bg=- cur=-
+pal:-
+screen:
+                            row7
+                                row8
+                                    row9
+                                        row10
+                                             row11
+                                                  row12
+                                                       row13
+                                                            row14
+                                                                 row15
+                                                                      row16
+                                                                           row17
+                                                                                
+row18
+     row19
+          row20
+               row21
+                    row22
+                         row23
+                              row24
+                                   row25
+                                        row26
+                                             row27
+                                                  row28
+                                                       row29
+scrollback:
+row0
+    row1
+        row2
+            row3
+                row4
+                    row5
+                        row6
+outq:
+-
+bell:0

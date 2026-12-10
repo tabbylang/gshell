@@ -1,0 +1,2626 @@
+// vt.tb — gshell 终端仿真核（G1，docs/01）
+//
+// 纯数据层：字节流 →（状态机）→ 屏幕模型 →（快照）→ 渲染层；按键/鼠标/粘贴 →（编码）→ 字节。
+// 不碰 gui、不碰 socket；所有接口主线程调用。单会话（gshell 单窗口纪律）。
+//
+// 存储与快照同构：行 = style-run 列表。run = {t, fg, bg, a, m}；多字素 run 仅当整段
+// 单宽（纯可打印 ASCII / DEC 映射段 / Ambiguous）；宽字符与组合簇单独成 run（w 字段记列宽，
+// 列 = run 宽度和）。列对齐 = run 宽度和，编辑类操作按 run 切分。
+// 颜色编码：-1 默认；0..255 调色板索引；≥0x1000000 打包 RGB（0x1000000+0xRRGGBB）。
+// 属性位（SGR 码=位号）：1 bold、2 dim、3 italic、4 underline、5 blink、7 reverse、8 dblstrike、9 crossed。
+//
+// 热路径批量原语优先（C9）：stream_split 一趟切行 → 段内扫描特殊字节（ESC/C0/DEL/≥0x80）→
+// 纯文本整段一个 run；逐字仅发生在控制字节与非 ASCII 段内。
+// 宽度 UAX #11 + 本项目定死值（R7）：W/F=2（CJK/全角/emoji 呈现序列）、Ambiguous=1、
+// 组合附标=0（挂前一格成字素簇）；DEC 特殊图形映射见 v_dec_map。
+//
+// 公共接口（docs/01 §2）：vt_feed / vt_screen_snapshot / vt_dirty / vt_scrollback_snapshot /
+// vt_resize / vt_flush_request / vt_encode_key / vt_encode_mouse / vt_encode_paste / vt_request_redraw。
+// golden 扩展：vt_init(cols,rows,sb_cap) 全量复位、vt_title()、vt_bell_count()、vt_canonical()、
+// vt_set_sink(fn) 应答输出回调注册、vt_test_reset()。
+
+var dict V = dict_new()
+
+// —— 解析器状态（docs/01 §4）——
+const int S_GROUND = 0
+const int S_ESC = 1
+const int S_ESC_INTER = 2
+const int S_CSI_ENTRY = 3
+const int S_CSI_PARAM = 4
+const int S_CSI_INTER = 5
+const int S_CSI_IGNORE = 6
+const int S_OSC = 7
+const int S_DCS_IGNORE = 8
+const int S_UTF8 = 9
+
+// —— 全量状态（vt_init 重建）——
+var int V_COLS = 80
+var int V_ROWS = 24
+var int V_SB_CAP = 10000
+var list V_MAIN = list_new()      // list[row]，行 = {runs,dirty,wrapped}
+var list V_ALT = list_new()
+var int V_ON_ALT = 0
+var list V_SB = list_new()             // 回看 ring（行 dict，与屏行同构）
+var int V_SB_TOP = 0                   // ring 内最老行下标（满员覆盖）
+var list V_DIRTY = list_new()          // 自上次 flush 脏行索引（读清）
+var int V_DIRTY_ALL = 0
+var int V_STATE = S_GROUND
+var list V_PNUM = list_new()           // CSI 数值参数（0=未指定，按 0 处理）
+var list V_PSUB = list_new()           // 子参数（38;5;n 的 5、38;2;r;g;b 的分量）——用扁平 list 记原始参数，SGR 解析时再分
+var int V_PCOUNT = 0
+var int V_PRIV = 0                     // '?' 私有标记
+var int V_INTER = 0                    // 中间字节（记录最后一个是哪个）
+var string V_OSC = ``                  // OSC 缓冲（UTF-8 string，NUL 安全）
+var int V_CY = 0                       // 光标行（当前屏）
+var int V_CX = 0                       // 光标列
+var int V_WRAP = 0                     // pending wrap（xterm delayed-wrap）
+var int V_PEN_FG = -1
+var int V_PEN_BG = -1
+var int V_PEN_A = 0
+var dict V_SAVE = dict_new()           // DECSC 保存槽 {cy,cx,fg,bg,a,g0,g1,gl,decawm}
+var int V_G0 = 0                       // charset：0=ASCII 1=DEC 特殊图形
+var int V_G1 = 0
+var int V_GL = 0                       // 0→G0 1→G1（SO/SI）
+var int V_DECKPAM = 0                  // ?1 DECCKM
+var int V_DECOM = 0                    // ?6 origin
+var int V_DECAWM = 1                   // ?7 autowrap
+var int V_DECTCEM = 1                  // ?25 光标可见
+var int V_IRM = 0                      // 非私有 4：记录（插入按覆盖——golden 锁）
+var int V_M1000 = 0
+var int V_M1002 = 0
+var int V_M1003 = 0
+var int V_M1006 = 0
+var int V_BP2004 = 0
+var int V_ALT1049 = 0
+var int V_ALT47 = 0                    // 当前生效的备用屏族（0/47/1047/1049）
+var set V_TABS = set_new()             // 制表位列集合
+var list V_PAL = list_new()            // 256 项调色板 `rrggbb`（OSC 4 改写，104 复位）
+var list V_PAL0 = list_new()           // 内置默认表（104 复位源）
+var dict V_PAL_OVR = dict_new()        // OSC 4 覆盖记录（golden 可见；104 清空）
+var string V_OSC_FG = ``               // OSC 10/11/12 覆盖（golden 记录；渲染层查）
+var string V_OSC_BG = ``
+var string V_OSC_CUR = ``
+var string V_TITLE = ``                // OSC 0/2
+var int V_BELLS = 0
+var string V_LASTG = ``                // 上一打印字素簇（REP 用）
+var int V_LASTGW = 0
+var list V_OUTQ = list_new()           // 应答队列（list[string] 字节串）
+var string V_SINK = ``                 // 输出 sink（invoke 目标函数名）
+var string V_EVENT_SINK = ``           // 事件 sink（window_change）
+var list HOTSET = list_new()   // 扫描集：全部 C0 + DEL
+var list V_UNK = list_new()
+var int V_RT = 0
+var int V_RB = 23            // 未知序列记录（golden 锁）
+
+// ==================== 工厂（Shell 纪律：显式零值 dict）====================
+
+function v_run() :
+{
+    var dict r = dict_new()
+    dict_set(r, `t`, ``)
+    dict_set(r, `fg`, -1)
+    dict_set(r, `bg`, -1)
+    dict_set(r, `a`, 0)
+    dict_set(r, `w`, 0)               // 显示列宽（run 总宽）
+    dict_set(r, `m`, 1)               // 1 = 可并入相邻同风格 run（整段单宽）
+    return r
+}
+
+function v_row() :
+{
+    var dict r = dict_new()
+    dict_set(r, `runs`, list_new())
+    dict_set(r, `dirty`, 0)
+    dict_set(r, `wrapped`, 0)
+    return r
+}
+
+// ==================== 初始化 ====================
+
+function vt_init(int cols, int rows, int sb_cap) :
+{
+    if (cols < 20) { cols = 20 }
+    if (rows < 6) { rows = 6 }
+    if (sb_cap < 0) { sb_cap = 0 }
+    V_COLS = cols
+    V_ROWS = rows
+    V_SB_CAP = sb_cap
+    v_build_palette()
+    V_SB = list_new()
+    V_SB_TOP = 0
+    V_ON_ALT = 0
+    V_DIRTY = list_new()
+    V_DIRTY_ALL = 0
+    V_STATE = S_GROUND
+    V_PNUM = list_new()
+    V_PSUB = list_new()
+    V_PCOUNT = 0
+    V_PRIV = 0
+    V_INTER = 0
+    V_OSC = ``
+    V_CY = 0
+    V_CX = 0
+    V_WRAP = 0
+    V_PEN_FG = -1
+    V_PEN_BG = -1
+    V_PEN_A = 0
+    V_SAVE = dict_new()
+    V_G0 = 0
+    V_G1 = 0
+    V_GL = 0
+    V_DECKPAM = 0
+    V_DECOM = 0
+    V_DECAWM = 1
+    V_DECTCEM = 1
+    V_IRM = 0
+    V_M1000 = 0
+    V_M1002 = 0
+    V_M1003 = 0
+    V_M1006 = 0
+    V_BP2004 = 0
+    V_ALT1049 = 0
+    V_ALT47 = 0
+    V_TABS = set_new()
+    V_OSC_FG = ``
+    V_OSC_BG = ``
+    V_OSC_CUR = ``
+    V_TITLE = ``
+    V_BELLS = 0
+    V_LASTG = ``
+    V_LASTGW = 0
+    V_OUTQ = list_new()
+    V_UNK = list_new()
+    V_RT = 0
+    V_RB = rows - 1
+    V_MAIN = list_new()
+    V_ALT = list_new()
+    var int i = 0
+    while (i < V_ROWS) {
+        list_push(V_MAIN, v_row())
+        list_push(V_ALT, v_row())
+        i = i + 1
+    }
+    i = 8
+    while (i < V_COLS) {
+        set_add(V_TABS, i)
+        i = i + 8
+    }
+    return 0
+}
+
+function vt_test_reset() :
+{
+    return vt_init(V_COLS, V_ROWS, V_SB_CAP)
+}
+
+function v_build_palette() :
+{
+    V_PAL0 = list_new()
+    var list vga = list_new()
+    list_push(vga, `000000`)
+    list_push(vga, `cd0000`)
+    list_push(vga, `00cd00`)
+    list_push(vga, `cdcd00`)
+    list_push(vga, `0000ee`)
+    list_push(vga, `cd00cd`)
+    list_push(vga, `00cdcd`)
+    list_push(vga, `e5e5e5`)
+    list_push(vga, `7f7f7f`)
+    list_push(vga, `ff0000`)
+    list_push(vga, `00ff00`)
+    list_push(vga, `ffff00`)
+    list_push(vga, `5c5cff`)
+    list_push(vga, `ff00ff`)
+    list_push(vga, `00ffff`)
+    list_push(vga, `ffffff`)
+    var int i = 0
+    while (i < 16) {
+        list_push(V_PAL0, list_get(vga, i))
+        i = i + 1
+    }
+    var int r = 0
+    var int g = 0
+    var int b = 0
+    var list cube = list_new()
+    list_push(cube, `00`)
+    list_push(cube, `5f`)
+    list_push(cube, `87`)
+    list_push(cube, `af`)
+    list_push(cube, `d7`)
+    list_push(cube, `ff`)
+    var int k = 0
+    while (k < 216) {
+        r = k / 36
+        g = (k / 6) % 6
+        b = k % 6
+        list_push(V_PAL0, list_get(cube, r) + list_get(cube, g) + list_get(cube, b))
+        k = k + 1
+    }
+    var int gr = 0
+    var list grs = list_new()
+    list_push(grs, `080808`)
+    list_push(grs, `121212`)
+    list_push(grs, `1c1c1c`)
+    list_push(grs, `262626`)
+    list_push(grs, `303030`)
+    list_push(grs, `3a3a3a`)
+    list_push(grs, `444444`)
+    list_push(grs, `4e4e4e`)
+    list_push(grs, `585858`)
+    list_push(grs, `626262`)
+    list_push(grs, `6c6c6c`)
+    list_push(grs, `767676`)
+    list_push(grs, `808080`)
+    list_push(grs, `8a8a8a`)
+    list_push(grs, `949494`)
+    list_push(grs, `9e9e9e`)
+    list_push(grs, `a8a8a8`)
+    list_push(grs, `b2b2b2`)
+    list_push(grs, `bcbcbc`)
+    list_push(grs, `c6c6c6`)
+    list_push(grs, `d0d0d0`)
+    list_push(grs, `dadada`)
+    list_push(grs, `e4e4e4`)
+    list_push(grs, `eeeeee`)
+    while (gr < 24) {
+        list_push(V_PAL0, list_get(grs, gr))
+        gr = gr + 1
+    }
+    V_PAL = list_new()
+    list_extend(V_PAL, V_PAL0)
+    V_PAL_OVR = dict_new()
+    return 0
+}
+
+// ==================== 宽度与 DEC 映射（R7 定死值）====================
+
+// 0=组合附标（挂前一格）；1=窄（含 Ambiguous）；2=宽（W/F）；-1=控制（不进 run）
+function v_width(int cp) :
+{
+    if (cp < 32) { return -1 }
+    if (cp == 127) { return -1 }
+    if (cp >= 128 and cp <= 159) { return -1 }      // C1：吞并记录（子集外）
+    // —— 组合附标/零宽（Mn 常用块 + VS）——
+    if (cp >= 768 and cp <= 879) { return 0 }
+    if (cp >= 683 and cp <= 687) { return 0 }
+    if (cp >= 1155 and cp <= 1161) { return 0 }
+    if (cp >= 1425 and cp <= 1469) { return 0 }
+    if (cp >= 1471 and cp <= 1471) { return 0 }
+    if (cp >= 1473 and cp <= 1474) { return 0 }
+    if (cp >= 1536 and cp <= 1542) { return 0 }
+    if (cp >= 1552 and cp <= 1562) { return 0 }
+    if (cp >= 1611 and cp <= 1631) { return 0 }
+    if (cp >= 1648 and cp <= 1648) { return 0 }
+    if (cp >= 1750 and cp <= 1775) { return 0 }
+    if (cp >= 2305 and cp <= 2307) { return 0 }
+    if (cp >= 6832 and cp <= 6847) { return 0 }
+    if (cp >= 6912 and cp <= 6987) { return 0 }
+    if (cp >= 7616 and cp <= 7679) { return 0 }
+    if (cp >= 8400 and cp <= 8432) { return 0 }
+    if (cp >= 65056 and cp <= 65071) { return 0 }
+    if (cp >= 65024 and cp <= 65039) { return 0 }
+    if (cp >= 67296 and cp <= 67381) { return 0 }
+    if (cp >= 67424 and cp <= 67431) { return 0 }
+    if (cp >= 68416 and cp <= 68437) { return 0 }
+    if (cp >= 69632 and cp <= 69807) { return 0 }
+    if (cp >= 69840 and cp <= 69864) { return 0 }
+    if (cp >= 69891 and cp <= 69921) { return 0 }
+    if (cp >= 70016 and cp <= 70080) { return 0 }
+    if (cp >= 70191 and cp <= 70202) { return 0 }
+    if (cp >= 70378 and cp <= 70403) { return 0 }
+    if (cp >= 70841 and cp <= 70851) { return 0 }
+    if (cp >= 71100 and cp <= 71127) { return 0 }
+    if (cp >= 71339 and cp <= 71346) { return 0 }
+    if (cp >= 72193 and cp <= 72202) { return 0 }
+    if (cp >= 72250 and cp <= 72263) { return 0 }
+    if (cp >= 72752 and cp <= 72768) { return 0 }
+    if (cp >= 73009 and cp <= 73014) { return 0 }
+    if (cp >= 73446 and cp <= 73462) { return 0 }
+    if (cp >= 70831 and cp <= 70850) { return 0 }
+    if (cp >= 70051 and cp <= 70078) { return 0 }
+    // —— 窄（Ambiguous 定死 1）：返回 1，见下方兜底 ——
+    // —— 宽（W/F）——
+    if (cp >= 4352 and cp <= 4447) { return 2 }
+    if (cp >= 8192 and cp <= 8294) { return 1 }      // EN QUAD..（Ambiguous → 1，R7）
+    if (cp >= 8313 and cp <= 8313) { return 2 }
+    if (cp >= 12288 and cp <= 12288) { return 2 }    // U+3000 表意空格（W）
+    if (cp >= 12289 and cp <= 12350) { return 2 }
+    if (cp >= 12353 and cp <= 12542) { return 2 }
+    if (cp >= 12549 and cp <= 12590) { return 2 }
+    if (cp >= 12593 and cp <= 12686) { return 2 }
+    if (cp >= 12688 and cp <= 12773) { return 2 }
+    if (cp >= 12784 and cp <= 12830) { return 2 }
+    if (cp >= 12832 and cp <= 12871) { return 2 }
+    if (cp >= 12880 and cp <= 42124) { return 2 }
+    if (cp >= 42128 and cp <= 42182) { return 2 }
+    if (cp >= 43360 and cp <= 43388) { return 2 }
+    if (cp >= 44032 and cp <= 55203) { return 2 }
+    if (cp >= 63744 and cp <= 64255) { return 2 }
+    if (cp >= 65040 and cp <= 65049) { return 2 }
+    if (cp >= 65072 and cp <= 65106) { return 2 }
+    if (cp >= 65108 and cp <= 65126) { return 2 }
+    if (cp >= 65128 and cp <= 65131) { return 2 }
+    if (cp >= 65281 and cp <= 65376) { return 2 }
+    if (cp >= 65504 and cp <= 65510) { return 2 }
+    if (cp >= 98000 and cp <= 98079) { return 2 }    // emoji ZWJ/键帽等 W
+    if (cp >= 917760 and cp <= 917999) { return 2 }  // 私用区平面 15（字体 emoji）
+    if (cp >= 983040 and cp <= 1048573) { return 2 }
+    if (cp >= 110592 and cp <= 110593) { return 2 }
+    if (cp >= 127488 and cp <= 127490) { return 2 }  // 国旗占位 W
+    if (cp >= 127504 and cp <= 127547) { return 2 }
+    if (cp >= 127552 and cp <= 127560) { return 2 }
+    if (cp >= 127744 and cp <= 127793) { return 2 }
+    if (cp >= 127799 and cp <= 127891) { return 2 }
+    if (cp >= 127904 and cp <= 127946) { return 2 }
+    if (cp >= 127968 and cp <= 127978) { return 2 }
+    if (cp >= 127981 and cp <= 127985) { return 2 }
+    if (cp >= 127988 and cp <= 127992) { return 2 }
+    if (cp >= 127996 and cp <= 128065) { return 2 }
+    if (cp >= 128066 and cp <= 128252) { return 2 }
+    if (cp >= 128255 and cp <= 128317) { return 2 }
+    if (cp >= 128331 and cp <= 128335) { return 2 }
+    if (cp >= 128336 and cp <= 128359) { return 2 }
+    if (cp >= 128378 and cp <= 128378) { return 2 }
+    if (cp >= 128405 and cp <= 128406) { return 2 }
+    if (cp >= 128420 and cp <= 128420) { return 2 }
+    if (cp >= 128506 and cp <= 128591) { return 2 }
+    if (cp >= 128640 and cp <= 128735) { return 2 }
+    if (cp >= 128742 and cp <= 128747) { return 2 }
+    if (cp >= 128749 and cp <= 128755) { return 2 }
+    if (cp >= 128763 and cp <= 128778) { return 2 }
+    if (cp >= 128782 and cp <= 128787) { return 2 }
+    if (cp >= 128884 and cp <= 128895) { return 2 }
+    if (cp >= 128985 and cp <= 128990) { return 2 }
+    if (cp >= 129000 and cp <= 129007) { return 2 }
+    if (cp >= 129292 and cp <= 129317) { return 2 }
+    if (cp >= 129320 and cp <= 129535) { return 2 }
+    if (cp >= 129648 and cp <= 129750) { return 2 }
+    if (cp >= 129776 and cp <= 129790) { return 2 }
+    if (cp >= 131072 and cp <= 196605) { return 2 }
+    return 1
+}
+
+// DEC 特殊图形（(0 / )0 charset）→ Unicode 制表符（标准 xterm decSpecialGraphics 表；
+// 表外 ASCII 原样）。映射字符 Ambiguous → 1 列（R7）。
+function v_dec_map(int cp) :
+{
+    if (cp == 96) { return 9670 }      // ` → ◆ U+25C6
+    if (cp == 97) { return 9618 }      // a → ▒ U+2592
+    if (cp == 102) { return 176 }      // f → ° U+00B0
+    if (cp == 103) { return 177 }      // g → ± U+00B1
+    if (cp == 106) { return 9496 }     // j → ┘ U+2518
+    if (cp == 107) { return 9488 }     // k → ┐ U+2510
+    if (cp == 108) { return 9484 }     // l → ┌ U+250C
+    if (cp == 109) { return 9492 }     // m → └ U+2514
+    if (cp == 110) { return 9532 }     // n → ┼ U+253C
+    if (cp == 111) { return 9146 }     // o → ⎺ U+23BA
+    if (cp == 112) { return 9147 }     // p → ⎻ U+23BB
+    if (cp == 113) { return 9472 }     // q → ─ U+2500
+    if (cp == 114) { return 9148 }     // r → ⎼ U+23BC
+    if (cp == 115) { return 9149 }     // s → ⎽ U+23BD
+    if (cp == 116) { return 9500 }     // t → ├ U+251C
+    if (cp == 117) { return 9508 }     // u → ┤ U+2524
+    if (cp == 118) { return 9524 }     // v → ┴ U+2534
+    if (cp == 119) { return 9516 }     // w → ┬ U+252C
+    if (cp == 120) { return 9474 }     // x → │ U+2502
+    if (cp == 121) { return 8804 }     // y → ≤ U+2264
+    if (cp == 122) { return 8805 }     // z → ≥ U+2265
+    if (cp == 123) { return 960 }      // { → π U+03C0
+    if (cp == 124) { return 8800 }     // | → ≠ U+2260
+    if (cp == 125) { return 163 }      // } → £ U+00A3
+    if (cp == 126) { return 183 }      // ~ → · U+00B7
+    return cp
+}
+
+// ==================== 行/列原语（run 列表）====================
+// 行 dict：{runs: list[run], dirty, wrapped, wcols}；run：{t, fg, bg, a, w, m}
+// m=1 ⇔ 整段单宽（纯可打印 ASCII 或 DEC 映射段），可并入相邻同风格 run。
+
+function v_grid() :
+{
+    if (V_ON_ALT == 1) { return V_ALT }
+    return V_MAIN
+}
+
+function v_grid_row(int r) :
+{
+    return list_get(v_grid(), r)
+}
+
+// 在行内 col 处制造 run 边界（col 落在合并 run 中间时切分）；返回该 run 下标
+function v_split_at(dict row, int col) :
+{
+    var list runs = dict_get(row, `runs`)
+    var int acc = 0
+    var int i = 0
+    while (i < list_size(runs)) {
+        var dict r = list_get(runs, i)
+        var int w = dict_get(r, `w`)
+        if (col == acc) { return i }
+        if (col < acc + w) {
+            // 落在 r 内部（r 必为 m=1 单宽段）
+            var int off = col - acc
+            var string t = dict_get(r, `t`)
+            var dict left = v_run()
+            dict_set(left, `t`, str_sub(t, 0, off))
+            dict_set(left, `fg`, dict_get(r, `fg`))
+            dict_set(left, `bg`, dict_get(r, `bg`))
+            dict_set(left, `a`, dict_get(r, `a`))
+            dict_set(left, `w`, off)
+            dict_set(left, `m`, 1)
+            var dict right = v_run()
+            dict_set(right, `t`, str_sub(t, off, str_len(t) - off))
+            dict_set(right, `fg`, dict_get(r, `fg`))
+            dict_set(right, `bg`, dict_get(r, `bg`))
+            dict_set(right, `a`, dict_get(r, `a`))
+            dict_set(right, `w`, w - off)
+            dict_set(right, `m`, 1)
+            list_remove(runs, i)
+            list_insert(runs, i, left)
+            list_insert(runs, i + 1, right)
+            return i + 1
+        }
+        acc = acc + w
+        i = i + 1
+    }
+    return list_size(runs)   // 行尾（空白区）
+}
+
+// 把行内第 col 格（已按格切好 run）设为 (t,w,fg,bg,a) 并尝试左右并段
+function v_set_cell(dict row, int col, string t, int w, int fg, int bg, int a, int m) :
+{
+    var list runs = dict_get(row, `runs`)
+    var int idx = v_split_at(row, col)
+    // 确保目标格是单独一个 run（若它跨多字素——只会是 m=1 段——再切）
+    if (idx < list_size(runs)) {
+        var dict r = list_get(runs, idx)
+        if (dict_get(r, `w`) > w) {
+            list_insert(runs, idx + 1, v_run())
+            var dict nr = list_get(runs, idx + 1)
+            dict_set(nr, `t`, ``)
+            dict_set(nr, `fg`, dict_get(r, `fg`))
+            dict_set(nr, `bg`, dict_get(r, `bg`))
+            dict_set(nr, `a`, dict_get(r, `a`))
+            dict_set(nr, `w`, 0)
+            dict_set(nr, `m`, 1)
+            // 原 run 缩：把多出来的部分挪到新 run
+            var int keep = w
+            var string tx = dict_get(r, `t`)
+            if (m == 1 or dict_get(r, `m`) == 1) {
+                dict_set(nr, `t`, str_sub(tx, keep, str_len(tx) - keep))
+                dict_set(nr, `w`, dict_get(r, `w`) - keep)
+                dict_set(r, `t`, str_sub(tx, 0, keep))
+                dict_set(r, `w`, keep)
+            }
+        }
+        dict_set(r, `t`, t)
+        dict_set(r, `fg`, fg)
+        dict_set(r, `bg`, bg)
+        dict_set(r, `a`, a)
+        if (dict_get(r, `w`) != w) { dict_set(r, `w`, w) }
+        dict_set(r, `m`, m)
+    } else {
+        // 行尾空白区 → 直接追加
+        var dict nr = v_run()
+        dict_set(nr, `t`, t)
+        dict_set(nr, `fg`, fg)
+        dict_set(nr, `bg`, bg)
+        dict_set(nr, `a`, a)
+        dict_set(nr, `w`, w)
+        dict_set(nr, `m`, m)
+        list_push(runs, nr)
+    }
+    v_merge_runs(row)
+    return 0
+}
+
+// 相邻同风格且 m=1 的 run 并段
+function v_merge_runs(dict row) :
+{
+    var list runs = dict_get(row, `runs`)
+    var int i = 0
+    while (i + 1 < list_size(runs)) {
+        var dict a = list_get(runs, i)
+        var dict b = list_get(runs, i + 1)
+        if (dict_get(a, `m`) == 1 and dict_get(b, `m`) == 1 and dict_get(a, `fg`) == dict_get(b, `fg`) and dict_get(a, `bg`) == dict_get(b, `bg`) and dict_get(a, `a`) == dict_get(b, `a`)) {
+            dict_set(a, `t`, dict_get(a, `t`) + dict_get(b, `t`))
+            dict_set(a, `w`, dict_get(a, `w`) + dict_get(b, `w`))
+            list_remove(runs, i + 1)
+        } else {
+            i = i + 1
+        }
+    }
+    return 0
+}
+
+function v_mark_dirty(dict row) :
+{
+    if (dict_get(row, `dirty`) == 0) {
+        dict_set(row, `dirty`, 1)
+        var int i = 0
+        var list runs = dict_get(row, `runs`)
+        // 找行索引（行 dict 在 grid 里）
+        while (i < list_size(v_grid())) {
+            if (list_get(v_grid(), i) == row) {
+                list_push(V_DIRTY, i)
+                break
+            }
+            i = i + 1
+        }
+    }
+    return 0
+}
+
+// ==================== 打印路径（热路径）====================
+
+// 在光标处落一个字素簇（w=显示列宽），推进光标（含 delayed-wrap）
+function v_put_cluster(string t, int w) :
+{
+    var dict row = v_grid_row(V_CY)
+    if (V_WRAP == 1) {
+        // 上一格写在末列：先换行再落字
+        v_wrap_next()
+        row = v_grid_row(V_CY)
+    }
+    // 行尾空白区外的写入：先补空白 run（m=1 可并）
+    if (V_CX > 0 and v_row_cols(row) < V_CX) {
+        v_fill_gap(row, V_CX)
+    }
+    var int cp = ord(t)
+    var int mflag = 1
+    if (v_cs_active() == 1 and str_len(t) == 1 and v_dec_map(cp) != cp) {
+        t = chr(v_dec_map(cp))
+    }
+    if (str_byte_len(t) != str_len(t)) { mflag = 0 }   // 非 ASCII 簇不可再切分
+    v_set_cell(row, V_CX, t, w, V_PEN_FG, V_PEN_BG, V_PEN_A, mflag)
+    v_mark_dirty(row)
+    if (w > 0) {
+        V_LASTG = t
+        V_LASTGW = w
+    }
+    V_CX = V_CX + w
+    if (V_CX >= V_COLS) {
+        if (V_DECAWM == 1) {
+            V_CX = V_COLS - 1
+            V_WRAP = 1              // 末列挂起：下一个打印字符先换行
+            if (w > 1) { V_CX = V_COLS }   // 宽字符恰好占满末两列：不挂起
+        } else {
+            V_CX = V_COLS - 1
+        }
+    }
+    return 0
+}
+
+function v_cs_active() :
+{
+    if (V_GL == 0) {
+        return V_G0
+    }
+    return V_G1
+}
+
+function v_bulk_run(stream seg) :
+{
+    var int n = stream_size(seg)
+    if (n == 0) { return 0 }
+    if (v_cs_active() == 1) {
+        v_walk_str(stream_to_str(seg))
+        return 0
+    }
+    var int pos = 0
+    var dict row = dict_new()
+    var int room = 0
+    var int take = 0
+    while (pos < n) {
+        if (V_WRAP == 1) {
+            v_wrap_next()
+        }
+        row = v_grid_row(V_CY)
+        if (V_CX > v_row_cols(row)) {
+            v_fill_gap(row, V_CX)
+        }
+        if (V_CX == v_row_cols(row)) {
+            room = V_COLS - V_CX
+            take = n - pos
+            if (take > room) {
+                take = room
+            }
+            v_append_run(row, stream_to_str(stream_slice(seg, pos, take)), room)
+            v_mark_dirty(row)
+            pos = pos + take
+            V_CX = V_CX + take
+        } else {
+            // 光标在行中（覆盖写）：逐格落
+            v_set_cell(row, V_CX, stream_to_str(stream_slice(seg, pos, 1)), 1, V_PEN_FG, V_PEN_BG, V_PEN_A, 1)
+            v_mark_dirty(row)
+            pos = pos + 1
+            V_CX = V_CX + 1
+        }
+        if (pos >= n) {
+            break
+        }
+        if (V_CX >= V_COLS) {
+            if (V_DECAWM == 0) {
+                V_CX = V_COLS - 1
+                break
+            }
+            v_wrap_next()
+        }
+    }
+    return 0
+}
+
+// 字符串版（非 ASCII 段经 v_walk_str 逐簇；ASCII 段走流版）
+// 字符串版：ASCII 走流版（线性），非 ASCII/DEC 走逐字素
+function v_bulk_run_str(string s) :
+{
+    if (str_len(s) == str_byte_len(s) and v_cs_active() == 0) {
+        v_bulk_run(str_to_stream(s))
+        return 0
+    }
+    v_walk_str(s)
+    return 0
+}
+
+// 追加合并（同风格并入尾 run；跨行尾截断）
+function v_append_run(dict row, string s, int room) :
+{
+    var list runs = dict_get(row, `runs`)
+    var int len = str_len(s)
+    if (len > room) { len = room }
+    if (len <= 0) { return 0 }
+    var string part = str_sub(s, 0, len)
+    if (list_size(runs) > 0) {
+        var dict last = list_get(runs, list_size(runs) - 1)
+        if (dict_get(last, `m`) == 1 and dict_get(last, `fg`) == V_PEN_FG and dict_get(last, `bg`) == V_PEN_BG and dict_get(last, `a`) == V_PEN_A) {
+            dict_set(last, `t`, dict_get(last, `t`) + part)
+            dict_set(last, `w`, dict_get(last, `w`) + len)
+            return 0
+        }
+    }
+    var dict nr = v_run()
+    dict_set(nr, `t`, part)
+    dict_set(nr, `fg`, V_PEN_FG)
+    dict_set(nr, `bg`, V_PEN_BG)
+    dict_set(nr, `a`, V_PEN_A)
+    dict_set(nr, `w`, len)
+    dict_set(nr, `m`, 1)
+    list_push(runs, nr)
+    return 0
+}
+
+// 非 ASCII 段：逐字素簇（基码点 + 紧随零宽码点；VS16 提升为 2）
+function v_walk_str(string s) :
+{
+    if (V_STATE != S_GROUND) {
+        var int k = 1
+        while (k <= str_len(s)) {
+            v_state_byte(ord(str_sub(s, k - 1, 1)))
+            k = k + 1
+        }
+        return 0
+    }
+    var int i = 1
+    var int n = str_len(s)
+    while (i <= n) {
+        var int cp = ord(str_sub(s, i - 1, 1))
+        var int w = v_width(cp)
+        if (w < 0) {
+            v_state_byte(cp)        // 段内 C0/DEL/C1（扫描漏网的）
+            i = i + 1
+        } else if (w == 0) {
+            v_attach_last(cp)       // 段首组合附标 → 挂上一格
+            i = i + 1
+        } else {
+            var string g = str_sub(s, i - 1, 1)
+            var int j = i + 1
+            var int vs16 = 0
+            while (j <= n) {
+                var int cp2 = ord(str_sub(s, j - 1, 1))
+                if (v_width(cp2) != 0) { break }
+                if (cp2 == 65039) { vs16 = 1 }
+                g = g + str_sub(s, j - 1, 1)
+                j = j + 1
+            }
+            if (vs16 == 1 and w == 1) { w = 2 }
+            v_put_cluster(g, w)
+            i = j
+        }
+    }
+    return 0
+}
+
+function v_has_dec(string s) :
+{
+    var int i = 1
+    while (i <= str_len(s)) {
+        if (v_dec_map(ord(str_sub(s, i - 1, 1))) != ord(str_sub(s, i - 1, 1))) { return 1 }
+        i = i + 1
+    }
+    return 0
+}
+
+function v_row_cols(dict row) :
+{
+    var int w = 0
+    for each (r in dict_get(row, `runs`)) {
+        w = w + dict_get(r, `w`)
+    }
+    return w
+}
+
+// 光标前的空白缺口 → 默认样式空白 run
+function v_fill_gap(dict row, int col) :
+{
+    var int w = v_row_cols(row)
+    if (col > w) {
+        var dict nr = v_run()
+        dict_set(nr, `t`, str_repeat(` `, col - w))
+        dict_set(nr, `w`, col - w)
+        list_push(dict_get(row, `runs`), nr)
+    }
+    return 0
+}
+
+// ==================== 解析器（docs/01 §4 状态机）====================
+// 热路径：stream_split 按 \n 一趟切段（C 速度）→ 段内扫描特殊字节（批量 find）→
+// 纯文本整段一个 run；逐字节仅发生在扫描原语与非 ASCII 段。
+// \n 只在 GROUND 态是控制；非 GROUND 态是数据（split 只信 GROUND 切点，golden 语料保证）。
+
+function vt_feed(stream s) :
+{
+    var int n = stream_size(s)
+    if (n == 0) { return 0 }
+    var list segs = stream_split(s, 10)
+    var int i = 0
+    var int cnt = list_size(segs)
+    while (i < cnt) {
+        var stream seg = list_get(segs, i)
+        if (i > 0) {
+            v_state_byte(10)      // 分隔符：GROUND 态 = LF；非 GROUND 态 = 数据
+        }
+        v_scan_seg(seg)
+        i = i + 1
+    }
+    // 末尾无 \n：最后一行残留待 flush（渲染层读 grid 即可见）
+    return 0
+}
+
+function v_scan_seg(stream seg) :
+{
+    var int n = stream_size(seg)
+    if (n == 0) { return 0 }
+    var string s = stream_to_str(seg)
+    if (str_len(s) == str_byte_len(s)) {
+        // 纯 ASCII：流级批量扫描（str_sub 按码点寻址是 O(pos)，大段会二次方）
+        v_scan_ascii_stream(seg)
+        return 0
+    }
+    // 含非 ASCII：逐字素簇（段短，golden 尺寸）
+    v_walk_str(s)
+    return 0
+}
+
+// 纯 ASCII 流段：hotset stream_find（C memchr）→ 整段一个 run（全批原语，线性）
+function v_hotset() :
+{
+    if (list_size(HOTSET) > 0) { return HOTSET }
+    var int b = 0
+    while (b < 32) {
+        list_push(HOTSET, b)
+        b = b + 1
+    }
+    list_push(HOTSET, 127)
+    return HOTSET
+}
+
+function v_scan_ascii_stream(stream seg) :
+{
+    var list hs = v_hotset()
+    var int n = stream_size(seg)
+    var int pos = 0
+    var int best = 0
+    var int i = 0
+    var int at = 0
+    while (pos < n) {
+        if (V_STATE != S_GROUND) {
+            v_state_byte(stream_get(seg, pos))
+            pos = pos + 1
+            continue
+        }
+        best = -1
+        i = 0
+        while (i < list_size(hs)) {
+            at = stream_find(seg, list_get(hs, i), pos)
+            if (at >= 0 and (best < 0 or at < best)) { best = at }
+            i = i + 1
+        }
+        if (best < 0) { best = n }
+        if (best > pos) { v_bulk_run(stream_slice(seg, pos, best - pos)) }
+        if (best < n) {
+            v_state_byte(stream_get(seg, best))
+            pos = best + 1
+        } else {
+            pos = best
+        }
+    }
+    return 0
+}
+
+// 纯 ASCII 段：扫描特殊字节（C0 + DEL；\n 已由 split 处理）。
+// 非 GROUND 态（段中途进了序列）：其后字节全部走状态机，直至回 GROUND。
+function v_state_byte(int cp) :
+{
+    if (V_STATE == S_GROUND) {
+        v_ground_byte(cp)
+        return 0
+    }
+    if (V_STATE == S_ESC) {
+        v_esc_byte(cp)
+        return 0
+    }
+    if (V_STATE == S_ESC_INTER) {
+        v_esc_inter_byte(cp)
+        return 0
+    }
+    if (V_STATE == S_CSI_ENTRY or V_STATE == S_CSI_PARAM or V_STATE == S_CSI_IGNORE) {
+        v_csi_byte(cp)
+        return 0
+    }
+    if (V_STATE == S_CSI_INTER) {
+        v_csi_inter_byte(cp)
+        return 0
+    }
+    if (V_STATE == S_OSC) {
+        v_osc_byte(cp)
+        return 0
+    }
+    if (V_STATE == S_DCS_IGNORE) {
+        v_dcs_byte(cp)
+        return 0
+    }
+    return 0
+}
+
+// GROUND 态收到的控制字节（C0 全部在此执行；未知吞并记录）
+function v_ground_byte(int b) :
+{
+    if (b == 7) {   // BEL
+        V_BELLS = V_BELLS + 1
+        return 0
+    }
+    if (b == 8) {   // BS
+        v_bs()
+        return 0
+    }
+    if (b == 9) {   // HT
+        v_ht()
+        return 0
+    }
+    if (b == 10 or b == 11 or b == 12) {   // LF/VT/FF
+        v_lf()
+        return 0
+    }
+    if (b == 13) {   // CR
+        V_CX = 0
+        V_WRAP = 0
+        return 0
+    }
+    if (b == 14) {   // SO → G1
+        V_GL = 1
+        return 0
+    }
+    if (b == 15) {   // SI → G0
+        V_GL = 0
+        return 0
+    }
+    if (b == 27) {   // ESC
+        v_esc_start()
+        return 0
+    }
+    if (b == 127) { return 0 }                               // DEL 吞
+    if (b < 32) { return 0 }                                 // 其余 C0 吞（golden 锁）
+    if (b >= 128 and b <= 159) {   // C1 吞并记录
+        v_unknown_byte(b)
+        return 0
+    }
+    v_put_cluster(chr(b), v_width(b))                         // UTF-8 首字节 → 逐码点收集
+    return 0
+}
+
+function v_unknown_byte(int b) :
+{
+    list_push(V_UNK, bytes_to_hexstr(str_to_stream(chr(b))))
+    return 0
+}
+
+// —— UTF-8 逐码点（S_UTF8 态：v_ground_byte 收到首字节后按码点读后续，段内完成）——
+// v_width 给出 0/1/2 = 簇基宽；簇收集在 v_walk_str（非 ASCII 段整体走那里）——
+// 单字节边界（段以非 ASCII 开头）走 v_walk_str。
+
+// —— ESCAPE ——
+function v_esc_start() :
+{
+    V_STATE = S_ESC
+    V_INTER = 0
+    return 0
+}
+
+function v_esc_byte(int b) :
+{
+    if (b < 32 and b != 27) {   // C0 中途立即执行（序列续跑——golden 锁）
+        v_ground_byte(b)
+        return 0
+    }
+    if (b == 27) {
+        v_esc_start()
+        return 0
+    }
+    if (b >= 32 and b <= 47) {
+        V_INTER = b
+        V_STATE = S_ESC_INTER
+        return 0
+    }
+    if (b == 91) {   // ESC [ → CSI
+        v_csi_start(0)
+        return 0
+    }
+    if (b == 93) {   // ESC ] → OSC
+        v_osc_start()
+        return 0
+    }
+    if (b == 80 or b == 88 or b == 94 or b == 95) {   // P X ^ _
+        v_dcs_start()
+        return 0
+    }
+    // 单字符 ESC 序列（子集）
+    V_STATE = S_GROUND
+    if (b == 55) {   // ESC 7
+        v_decsc()
+        return 0
+    }
+    if (b == 56) {   // ESC 8
+        v_decrc()
+        return 0
+    }
+    if (b == 68) {   // ESC D = IND
+        v_lf()
+        return 0
+    }
+    if (b == 77) {   // ESC M = RI
+        v_ri()
+        return 0
+    }
+    if (b == 69) {   // ESC E = NEL
+        v_cr()
+        v_lf()
+        return 0
+    }
+    if (b == 72) {   // ESC H = HTS
+        v_hts()
+        return 0
+    }
+    v_unknown_byte(b)
+    return 0
+}
+
+function v_esc_inter_byte(int b) :
+{
+    if (b < 32 and b != 27) {
+        v_ground_byte(b)
+        return 0
+    }
+    if (b == 27) {
+        v_esc_start()
+        return 0
+    }
+    V_STATE = S_GROUND
+    // 子集：( B/( 0 / ) B / ) 0
+    if (V_INTER == 40) {
+        if (b == 66) {
+            V_G0 = 0
+            return 0
+        }
+        if (b == 48) {
+            V_G0 = 1
+            return 0
+        }
+    }
+    if (V_INTER == 41) {
+        if (b == 66) {
+            V_G1 = 0
+            return 0
+        }
+        if (b == 48) {
+            V_G1 = 1
+            return 0
+        }
+    }
+    v_unknown_byte(b)
+    return 0
+}
+
+// —— CSI ——
+function v_csi_start(int priv) :
+{
+    V_STATE = S_CSI_ENTRY
+    V_PNUM = list_new()
+    V_PSUB = list_new()
+    V_PRIV = priv
+    V_INTER = 0
+    return 0
+}
+
+function v_csi_byte(int b) :
+{
+    if (b < 32 and b != 27) {
+        v_ground_byte(b)
+        return 0
+    }
+    if (b == 27) {
+        v_csi_cancel()
+        v_esc_start()
+        return 0
+    }
+    if (b >= 48 and b <= 57) {               // 数字
+        v_pnum_add(V_PNUM, b - 48)
+        return 0
+    }
+    if (b == 59) {   // 参数分隔
+        v_pnum_end(V_PNUM, V_PSUB, 0)
+        return 0
+    }
+    if (b == 58) {   // 子参数分隔（SGR 38:5:n）
+        v_pnum_end(V_PNUM, V_PSUB, 1)
+        return 0
+    }
+    if (b >= 60 and b <= 63) {   // 私有标记 <=>?
+        V_PRIV = b
+        return 0
+    }
+    if (b >= 32 and b <= 47) {
+        V_INTER = b
+        V_STATE = S_CSI_INTER
+        return 0
+    }
+    if (b >= 64) {
+        v_csi_final(b)
+        return 0
+    }
+    return 0
+}
+
+function v_csi_inter_byte(int b) :
+{
+    if (b < 32 and b != 27) {
+        v_ground_byte(b)
+        return 0
+    }
+    if (b == 27) {
+        v_csi_cancel()
+        v_esc_start()
+        return 0
+    }
+    if (b >= 64) {
+        v_csi_final(b)
+        return 0
+    }
+    v_csi_cancel()
+    v_unknown_byte(b)
+    return 0
+}
+
+function v_csi_cancel() :
+{
+    // 中途 C0/ESC 打断：未完成序列丢弃（golden 锁）
+    V_PNUM = list_new()
+    V_PSUB = list_new()
+    V_PRIV = 0
+    V_INTER = 0
+    V_STATE = S_GROUND
+    return 0
+}
+
+function v_pnum_add(list l, int d) :
+{
+    if (list_size(l) == 0) {
+        list_push(l, d)
+    } else {
+        var int last = list_get(l, list_size(l) - 1)
+        if (last == -1) {
+            list_set(l, list_size(l) - 1, d)
+        } else {
+            list_set(l, list_size(l) - 1, last * 10 + d)
+        }
+    }
+    return 0
+}
+
+// 结束一个参数：v 标记是否子参数（子参数占位 -2 基址便于区分）
+function v_pnum_end(list l, list sub, int issub) :
+{
+    if (issub == 1) {
+        list_push(sub, 1)
+    } else {
+        list_push(sub, 0)
+    }
+    if (list_size(l) == 0 or list_get(l, list_size(l) - 1) == -1) {
+        if (list_size(l) > 0) {
+            list_set(l, list_size(l) - 1, 0)
+        } else {
+            list_push(l, 0)
+        }
+    }
+    list_push(l, -1)   // 占位：下一个数字填充
+    return 0
+}
+
+function v_pnum_finalize() :
+{
+    if (list_size(V_PNUM) > 0 and list_get(V_PNUM, list_size(V_PNUM) - 1) == -1) {
+        list_set(V_PNUM, list_size(V_PNUM) - 1, 0)
+    }
+    return 0
+}
+
+function v_p(int i) :      // 第 i 个参数（0 起；缺省 0）
+{
+    if (i < 0 or i >= list_size(V_PNUM)) { return 0 }
+    var any v = list_get(V_PNUM, i)
+    if (type_of(v) != `int`) { return 0 }
+    return v
+}
+
+// 段首组合附标 → 并入最后一格（字素簇延伸）；无前格丢弃
+function v_attach_last(int cp) :
+{
+    var dict row = v_grid_row(V_CY)
+    var list runs = dict_get(row, `runs`)
+    if (list_size(runs) > 0) {
+        var dict last = list_get(runs, list_size(runs) - 1)
+        dict_set(last, `t`, dict_get(last, `t`) + chr(cp))
+        v_mark_dirty(row)
+    }
+    return 0
+}
+
+// ==================== 光标/滚动/制表 ====================
+
+function v_bs() :
+{
+    if (V_CX > 0) { V_CX = V_CX - 1 }
+    V_WRAP = 0
+    return 0
+}
+
+function v_cr() :
+{
+    V_CX = 0
+    V_WRAP = 0
+    return 0
+}
+
+function v_ht() :
+{
+    var int c = V_CX + 1
+    while (c < V_COLS) {
+        if (set_contains(V_TABS, c)) {
+            V_CX = c
+            return 0
+        }
+        c = c + 1
+    }
+    V_CX = V_COLS - 1
+    return 0
+}
+
+function v_wrap_next() :
+{
+    V_WRAP = 0
+    V_CX = 0
+    v_lf()
+    return 0
+}
+
+// LF/VT/FF：下移一行；滚动区内越底 → 滚动（主屏且区顶=0 时滚出行进回看）
+function v_lf() :
+{
+    var int top = V_RT
+    var int bot = V_RB
+    if (V_CY == bot) {
+        v_scroll_up(1)
+        return 0
+    }
+    if (V_CY < bot) { V_CY = V_CY + 1 }
+    return 0
+}
+
+function v_ri() :
+{
+    var int top = V_RT
+    if (V_CY == top) {
+        v_scroll_down(1)
+        return 0
+    }
+    if (V_CY > top) { V_CY = V_CY - 1 }
+    return 0
+}
+
+// 区域滚动（向上：内容上行，底空 n 行）。主屏区顶=0 时顶行进回看。
+function v_scroll_up(int n) :
+{
+    var int top = V_RT
+    var int bot = V_RB
+    var list g = v_grid()
+    var int i = 0
+    while (i < n) {
+        if (V_ON_ALT == 0 and top == 0) {
+            v_sb_push(list_get(g, top))
+        }
+        var dict r = list_get(g, top)
+        dict_set(r, `runs`, list_new())
+        dict_set(r, `wrapped`, 0)
+        list_remove(g, top)
+        list_insert(g, bot, r)
+        v_mark_dirty(r)
+        i = i + 1
+    }
+    if (V_CY > bot) { V_CY = bot }
+    return 0
+}
+
+function v_scroll_down(int n) :
+{
+    var int top = V_RT
+    var int bot = V_RB
+    var list g = v_grid()
+    var int i = 0
+    while (i < n) {
+        var dict r = list_get(g, bot)
+        dict_set(r, `runs`, list_new())
+        dict_set(r, `wrapped`, 0)
+        list_remove(g, bot)
+        list_insert(g, top, r)
+        v_mark_dirty(r)
+        i = i + 1
+    }
+    if (V_CY < top) { V_CY = top }
+    return 0
+}
+
+// ==================== 回看 ring ====================
+
+function v_sb_push(dict row) :
+{
+    if (V_SB_CAP <= 0) { return 0 }
+    var dict snap = v_row()
+    dict_set(snap, `wrapped`, dict_get(row, `wrapped`))
+    var list runs = list_new()
+    for each (r in dict_get(row, `runs`)) {
+        var dict nr = v_run()
+        dict_set(nr, `t`, dict_get(r, `t`))
+        dict_set(nr, `fg`, dict_get(r, `fg`))
+        dict_set(nr, `bg`, dict_get(r, `bg`))
+        dict_set(nr, `a`, dict_get(r, `a`))
+        dict_set(nr, `w`, dict_get(r, `w`))
+        dict_set(nr, `m`, dict_get(r, `m`))
+        list_push(runs, nr)
+    }
+    dict_set(snap, `runs`, runs)
+    if (list_size(V_SB) < V_SB_CAP) {
+        list_push(V_SB, snap)
+    } else {
+        list_set(V_SB, V_SB_TOP, snap)
+        V_SB_TOP = (V_SB_TOP + 1) % V_SB_CAP
+    }
+    return 0
+}
+
+function v_sb_at(int i) :
+{
+    return list_get(V_SB, (V_SB_TOP + i) % list_size(V_SB))
+}
+
+// ==================== CSI 终字节派发（docs/01 §4 支持集）====================
+
+function v_csi_final(int f) :
+{
+    v_pnum_finalize()
+    V_STATE = S_GROUND
+    V_INTER = 0
+    // —— 光标 ——
+    if (f == 65) {   // CUU
+        v_cup_y(V_CY - v_p(0))
+        return 0
+    }
+    if (f == 66) {   // CUD
+        v_cup_y(V_CY + v_p(0))
+        return 0
+    }
+    if (f == 67) {   // CUF
+        v_cup_x(V_CX + v_p(0))
+        return 0
+    }
+    if (f == 68) {   // CUB
+        v_cup_x(V_CX - v_p(0))
+        return 0
+    }
+    if (f == 69) {   // CNL
+        v_cr()
+        v_lf()
+        return 0
+    }
+    if (f == 70) {   // CPL
+        v_cr()
+        v_ri()
+        return 0
+    }
+    if (f == 71) {   // CHA 列绝对
+        v_cup_x(v_p(0) - 1)
+        return 0
+    }
+    if (f == 72 or f == 102) {   // CUP/HVP
+        v_cup(v_p(0) - 1, v_p(1) - 1)
+        return 0
+    }
+    if (f == 100) {   // VPA
+        v_cup_y(v_p(0) - 1)
+        return 0
+    }
+    // —— 擦除/插入删除 ——
+    if (f == 74) {   // ED
+        v_ed(v_p(0))
+        return 0
+    }
+    if (f == 75) {   // EL
+        v_el(v_p(0))
+        return 0
+    }
+    if (f == 64) {   // ICH
+        v_ich(v_p(0))
+        return 0
+    }
+    if (f == 80) {   // DCH
+        v_dch(v_p(0))
+        return 0
+    }
+    if (f == 76) {   // IL
+        v_il(v_p(0))
+        return 0
+    }
+    if (f == 77) {   // DL
+        v_dl(v_p(0))
+        return 0
+    }
+    // —— 模式/设置 ——
+    if (f == 114) {   // DECSTBM
+        v_decstbm()
+        return 0
+    }
+    if (f == 104) {   // SM 非私有（4=IRM 记录）
+        v_set_mode(1)
+        return 0
+    }
+    if (f == 108) {   // RM
+        v_set_mode(0)
+        return 0
+    }
+    if (f == 109) {   // SGR
+        v_sgr()
+        return 0
+    }
+    if (f == 103) {   // TBC
+        v_tbc()
+        return 0
+    }
+    if (f == 98) {   // REP
+        v_rep()
+        return 0
+    }
+    // —— 应答 ——
+    if (f == 110) {   // DSR
+        v_dsr()
+        return 0
+    }
+    if (f == 99) {   // DA
+        v_da()
+        return 0
+    }
+    if (f == 82) {   // CPR 收到：吞并记录
+        list_push(V_UNK, bytes_to_hexstr(str_to_stream(chr(f))))
+        return 0
+    }
+    // 其余终字节：吞并记录（未知子集）
+    list_push(V_UNK, bytes_to_hexstr(str_to_stream(chr(f))))
+    return 0
+}
+
+// h/l 模式：私有 = ? 前缀（子集：?1 ?6 ?7 ?25 ?12 ?40/80 ?1049/1047/47 1000/1002/1003/1006 2004）
+// 非私有：4 = IRM 记录
+function v_set_mode(int on) :
+{
+    var int i = 0
+    var int m = 0
+    var int known = 0
+    while (i < list_size(V_PNUM)) {
+        m = list_get(V_PNUM, i)
+        known = 0
+        if (V_PRIV == 0) {
+            if (m == 4) {
+                V_IRM = on
+            } else {
+                list_push(V_UNK, `mode` + to_string(m))
+            }
+            i = i + 1
+            continue
+        }
+        if (m == 1) {
+            V_DECKPAM = on
+            known = 1
+        }
+        if (m == 6) {
+            V_DECOM = on
+            known = 1
+        }
+        if (m == 7) {
+            V_DECAWM = on
+            known = 1
+        }
+        if (m == 25) {
+            V_DECTCEM = on
+            known = 1
+        }
+        if (m == 12 or m == 40 or m == 80) {
+            known = 1
+        }
+        if (m == 1000) {
+            V_M1000 = on
+            known = 1
+        }
+        if (m == 1002) {
+            V_M1002 = on
+            known = 1
+        }
+        if (m == 1003) {
+            V_M1003 = on
+            known = 1
+        }
+        if (m == 1006) {
+            V_M1006 = on
+            known = 1
+        }
+        if (m == 2004) {
+            V_BP2004 = on
+            known = 1
+        }
+        if (m == 1049) {
+            V_ALT1049 = on
+            v_alt_screen(m, on)
+            known = 1
+        }
+        if (m == 1047) {
+            v_alt_screen(m, on)
+            known = 1
+        }
+        if (m == 47) {
+            v_alt_screen(m, on)
+            known = 1
+        }
+        if (known == 0) {
+            list_push(V_UNK, `mode` + to_string(m))
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+
+function v_rep() :
+{
+    var int n = v_p(0)
+    if (n <= 0) { n = 1 }
+    if (str_len(V_LASTG) == 0) { return 0 }
+    var int i = 0
+    while (i < n) {
+        v_put_cluster(V_LASTG, V_LASTGW)
+        i = i + 1
+    }
+    return 0
+}
+
+function v_dsr() :
+{
+    var int mode = v_p(0)
+    if (mode == 5) {
+        v_outq(chr(27) + `[0n`)
+        return 0
+    }
+    if (mode == 6) {
+        v_outq(chr(27) + `[` + to_string(V_CY + 1) + `;` + to_string(V_CX + 1) + `R`)
+        return 0
+    }
+    return 0
+}
+
+function v_da() :
+{
+    if (V_PRIV == 62) {
+        // DA2（>)：VT220 级应答
+        v_outq(chr(27) + `[>0;140;0c`)
+        return 0
+    }
+    v_outq(chr(27) + `[?6c`)
+    return 0
+}
+
+// ==================== 输出队列 ====================
+
+function v_outq(string b) :
+{
+    list_push(V_OUTQ, b)
+    return 0
+}
+
+// ==================== resize / reflow（docs/01 §9）====================
+
+function vt_resize(int cols, int rows) :
+{
+    if (cols < 20) { cols = 20 }
+    if (rows < 6) { rows = 6 }
+    if (cols == V_COLS and rows == V_ROWS) { return 0 }
+    // 主屏：reflow（wrapped 逻辑行重拼重切；保头，尾部溢出丢弃，v1 锁）
+    var list nm = v_reflow(V_MAIN, cols)
+    while (list_size(nm) > rows) { list_remove(nm, list_size(nm) - 1) }
+    while (list_size(nm) < rows) { list_push(nm, v_row()) }
+    var int i = 0
+    while (i < rows) {
+        list_set(V_MAIN, i, list_get(nm, i))
+        i = i + 1
+    }
+    // 备用屏：重建空白（应用收到 SIGWINCH 自行重画——xterm 同款）
+    V_ALT = list_new()
+    i = 0
+    while (i < rows) {
+        list_push(V_ALT, v_row())
+        i = i + 1
+    }
+    // 回看：ring 顺序展开 → reflow → 保尾裁到 cap
+    if (list_size(V_SB) > 0) {
+        var list sbo = list_new()
+        var int k = 0
+        while (k < list_size(V_SB)) {
+            list_push(sbo, v_sb_at(k))
+            k = k + 1
+        }
+        var list nsb = v_reflow(sbo, cols)
+        while (list_size(nsb) > V_SB_CAP) { list_remove(nsb, 0) }
+        V_SB = nsb
+        V_SB_TOP = 0
+    }
+    V_COLS = cols
+    V_ROWS = rows
+    V_RT = 0
+    V_RB = rows - 1
+    if (V_CY >= rows) { V_CY = rows - 1 }
+    if (V_CX >= cols) { V_CX = cols - 1 }
+    V_WRAP = 0
+    v_dirty_all()
+    v_outq(`window_change`)
+    return 0
+}
+
+// reflow：行列表 → 逻辑行（wrapped 接续合并）→ 按新宽重切（m=1 run 按字符切，簇原子）
+function v_reflow(list g, int cols) :
+{
+    var list logical = list_new()
+    var list cur = list_new()
+    for each (row in g) {
+        for each (r in dict_get(row, `runs`)) {
+            list_push(cur, r)
+        }
+        if (dict_get(row, `wrapped`) != 1) {
+            list_push(logical, cur)
+            cur = list_new()
+        }
+    }
+    if (list_size(cur) > 0) { list_push(logical, cur) }
+    var list out = list_new()
+    for each (line in logical) {
+        var dict nrow = v_row()
+        var int w = 0
+        for each (r in line) {
+            var string t = dict_get(r, `t`)
+            var int rw = dict_get(r, `w`)
+            var int m = dict_get(r, `m`)
+            var int off = 0
+            while (off < rw) {
+                if (w >= cols) {
+                    dict_set(nrow, `wrapped`, 1)
+                    list_push(out, nrow)
+                    nrow = v_row()
+                    w = 0
+                }
+                if (m == 1) {
+                    var int room = cols - w
+                    var int takec = rw - off
+                    if (takec > room) { takec = room }
+                    var dict piece = v_run()
+                    dict_set(piece, `t`, str_sub(t, off, takec))
+                    dict_set(piece, `fg`, dict_get(r, `fg`))
+                    dict_set(piece, `bg`, dict_get(r, `bg`))
+                    dict_set(piece, `a`, dict_get(r, `a`))
+                    dict_set(piece, `w`, takec)
+                    dict_set(piece, `m`, 1)
+                    list_push(dict_get(nrow, `runs`), piece)
+                    w = w + takec
+                    off = off + takec
+                } else {
+                    if (w + rw > cols) {
+                        dict_set(nrow, `wrapped`, 1)
+                        list_push(out, nrow)
+                        nrow = v_row()
+                        w = 0
+                    }
+                    list_push(dict_get(nrow, `runs`), r)
+                    w = w + rw
+                    off = rw
+                }
+            }
+        }
+        list_push(out, nrow)
+    }
+    return out
+}
+
+// ==================== 快照与脏区（docs/01 §2/§5）====================
+
+function vt_screen_snapshot() :
+{
+    return v_grid()
+}
+
+function vt_dirty() :
+{
+    var list out = V_DIRTY
+    V_DIRTY = list_new()
+    return out
+}
+
+function vt_request_redraw() :
+{
+    v_dirty_all()
+    return 0
+}
+
+function v_dirty_all() :
+{
+    V_DIRTY = list_new()
+    var int i = 0
+    while (i < V_ROWS) {
+        list_push(V_DIRTY, i)
+        i = i + 1
+    }
+    return 0
+}
+
+function vt_scrollback_snapshot(int top, int rows) :
+{
+    var list out = list_new()
+    var int n = list_size(V_SB)
+    if (top < 0) { top = 0 }
+    if (top > n) { top = n }
+    var int i = 0
+    while (i < rows and top + i < n) {
+        list_push(out, v_sb_at(top + i))
+        i = i + 1
+    }
+    return out
+}
+
+function vt_flush_request() :
+{
+    var int i = 0
+    var list args = list_new()
+    while (i < list_size(V_OUTQ)) {
+        var string b = list_get(V_OUTQ, i)
+        if (str_len(V_SINK) > 0 and b != `window_change`) {
+            list_clear(args)
+            list_push(args, b)
+            invoke(V_SINK, args)
+        }
+        if (b == `window_change` and str_len(V_EVENT_SINK) > 0) {
+            list_clear(args)
+            list_push(args, b)
+            invoke(V_EVENT_SINK, args)
+        }
+        i = i + 1
+    }
+    V_OUTQ = list_new()
+    return 0
+}
+
+function vt_set_sink(string fn) :
+{
+    V_SINK = fn
+    return 0
+}
+
+function vt_modes_line() :
+{
+    var string s = ``
+    if (V_DECKPAM == 1) { s = s + `1 ` }
+    if (V_DECOM == 1) { s = s + `6 ` }
+    if (V_DECAWM == 1) { s = s + `7 ` }
+    if (V_DECTCEM == 1) { s = s + `25 ` }
+    if (V_IRM == 1) { s = s + `4 ` }
+    if (V_M1000 == 1) { s = s + `1000 ` }
+    if (V_M1002 == 1) { s = s + `1002 ` }
+    if (V_M1003 == 1) { s = s + `1003 ` }
+    if (V_M1006 == 1) { s = s + `1006 ` }
+    if (V_BP2004 == 1) { s = s + `2004 ` }
+    if (V_ALT47 != 0) { s = s + to_string(V_ALT47) + ` ` }
+    if (str_len(s) == 0) { return `-` }
+    return s
+}
+
+function vt_set_event_sink(string fn) :
+{
+    V_EVENT_SINK = fn
+    return 0
+}
+
+// ==================== 键码/鼠标/粘贴编码（docs/01 §6/§7）====================
+// mods 位掩码（G0 实测）：shift=1、ctrl=64、alt=256、primary=1024（非 macOS primary=ctrl）。
+
+function vt_encode_key(string key, int mods) :
+{
+    var int alt = bit_and(mods, 256)
+    var int ctrl = bit_and(mods, 64)
+    var int shift = bit_and(mods, 1)
+    var string base = ``
+    // —— 功能键表 ——
+    if (key == `up`) { base = v_ss3(`A`) }
+    if (key == `down`) { base = v_ss3(`B`) }
+    if (key == `right`) { base = v_ss3(`C`) }
+    if (key == `left`) { base = v_ss3(`D`) }
+    if (key == `home`) { base = chr(27) + `OH` }
+    if (key == `end`) { base = chr(27) + `OF` }
+    if (key == `insert`) { base = chr(27) + `[2~` }
+    if (key == `delete`) { base = chr(27) + `[3~` }
+    if (key == `pageup`) { base = chr(27) + `[5~` }
+    if (key == `pagedown`) { base = chr(27) + `[6~` }
+    if (key == `backspace`) { base = chr(127) }
+    if (key == `return`) { base = chr(13) }
+    if (key == `tab`) {
+        if (shift == 1) {
+            base = chr(27) + `[Z`
+        } else {
+            base = chr(9)
+        }
+    }
+    if (key == `escape`) { base = chr(27) }
+    if (key == `f1`) { base = chr(27) + `OP` }
+    if (key == `f2`) { base = chr(27) + `OQ` }
+    if (key == `f3`) { base = chr(27) + `OR` }
+    if (key == `f4`) { base = chr(27) + `OS` }
+    if (key == `f5`) { base = chr(27) + `[15~` }
+    if (key == `f6`) { base = chr(27) + `[17~` }
+    if (key == `f7`) { base = chr(27) + `[18~` }
+    if (key == `f8`) { base = chr(27) + `[19~` }
+    if (key == `f9`) { base = chr(27) + `[20~` }
+    if (key == `f10`) { base = chr(27) + `[21~` }
+    if (key == `f11`) { base = chr(27) + `[23~` }
+    if (key == `f12`) { base = chr(27) + `[24~` }
+    // —— Ctrl/Shift + 字母 ——
+    if (str_len(key) == 1 and base == ``) {
+        var int cp = ord(key)
+        if (ctrl == 64 and cp >= 97 and cp <= 122) { base = chr(cp - 96) }
+        if (ctrl == 64 and cp >= 65 and cp <= 90) { base = chr(cp - 64) }
+        if (ctrl == 0 and cp >= 97 and cp <= 122 and shift == 1) { base = chr(cp - 32) }
+        if (ctrl == 0 and shift == 0 and cp >= 97 and cp <= 122) { base = chr(cp) }
+        if (shift == 1 and cp >= 65 and cp <= 90) { base = chr(cp) }
+        if (base == `` and cp >= 32) { base = key }
+    }
+    if (alt == 256 and str_len(base) > 0) {
+        return chr(27) + base
+    }
+    return base
+}
+
+// DECCKM 影响方向键；Home/End 两态都走 SS3
+function v_ss3(string c) :
+{
+    if (V_DECKPAM == 1) {
+        return chr(27) + `O` + c
+    }
+    return chr(27) + `[` + c
+}
+
+// 鼠标：SGR 像素事件。1000/1002/1003 任一开才发；拖拽 32 位仅 1002/1003；
+// 滚轮 64/65 仅 1006 开时转发（§10）。ev = {btn, col, row, press, drag}
+function vt_encode_mouse(dict ev) :
+{
+    var int btn = dict_get(ev, `btn`)
+    var int col = dict_get(ev, `col`)
+    var int row = dict_get(ev, `row`)
+    var int press = dict_get(ev, `press`)
+    if (V_M1000 == 0 and V_M1002 == 0 and V_M1003 == 0) { return `` }
+    if (btn >= 64 and V_M1006 == 0) { return `` }      // 滚轮仅 1006 开时转发（§10）
+    var int b = btn
+    if (dict_get(ev, `drag`) == 1 and (V_M1002 == 1 or V_M1003 == 1)) {
+        b = bit_or(b, 32)
+    }
+    var string end = `m`
+    if (press == 1) { end = `M` }
+    return chr(27) + `[<` + to_string(b) + `;` + to_string(col) + `;` + to_string(row) + end
+}
+
+// 粘贴：2004 开 → 括号包裹；关 → 直发
+function vt_encode_paste(string text) :
+{
+    if (V_BP2004 == 1) {
+        return chr(27) + `[200~` + text + chr(27) + `[201~`
+    }
+    return text
+}
+
+// ==================== golden 读取口 ====================
+
+function vt_title() :
+{
+    return V_TITLE
+}
+
+function vt_bell_count() :
+{
+    return V_BELLS
+}
+
+function vt_unknown_log() :
+{
+    return V_UNK
+}
+
+function vt_modes_snapshot() :
+{
+    var list out = list_new()
+    if (V_DECKPAM == 1) { list_push(out, 1) }
+    if (V_DECOM == 1) { list_push(out, 6) }
+    if (V_DECAWM == 1) { list_push(out, 7) }
+    if (V_DECTCEM == 1) { list_push(out, 25) }
+    if (V_IRM == 1) { list_push(out, 4) }
+    if (V_M1000 == 1) { list_push(out, 1000) }
+    if (V_M1002 == 1) { list_push(out, 1002) }
+    if (V_M1003 == 1) { list_push(out, 1003) }
+    if (V_M1006 == 1) { list_push(out, 1006) }
+    if (V_BP2004 == 1) { list_push(out, 2004) }
+    if (V_ALT1049 == 1) { list_push(out, 1049) }
+    return out
+}
+
+// ==================== vt_canonical（golden 全文比对格式，格式即锁定面）====================
+// 行 = 文本内嵌样式摘要：默认风格段原样；非默认段 text{fg;bg;attrs}。
+// 样式编码：d 默认 | p<idx> 调色板 | #rrggbb 打包 RGB。attrs 字母序：b d i u l r s x，空为 -。
+// 行尾空格保留（不 trim）；空行 = 空行。
+
+function vt_canonical() :
+{
+    var list out = list_new()
+    if (str_len(V_TITLE) > 0) {
+        list_push(out, `title:` + V_TITLE)
+    } else {
+        list_push(out, `title:-`)
+    }
+    list_push(out, `cursor:` + to_string(V_CY) + `,` + to_string(V_CX) + ` visible=` + to_string(V_DECTCEM))
+    list_push(out, `modes:` + vt_modes_line())
+    list_push(out, `osc: fg=` + v_or_dash(V_OSC_FG) + ` bg=` + v_or_dash(V_OSC_BG) + ` cur=` + v_or_dash(V_OSC_CUR))
+    list_push(out, `pal:` + v_pal_ovr_line())
+    list_push(out, `screen:`)
+    for each (row in v_grid()) {
+        list_push(out, v_render_row(row))
+    }
+    list_push(out, `scrollback:`)
+    var int i = 0
+    while (i < list_size(V_SB)) {
+        list_push(out, v_render_row(v_sb_at(i)))
+        i = i + 1
+    }
+    list_push(out, `outq:`)
+    if (list_size(V_OUTQ) == 0) {
+        list_push(out, `-`)
+    }
+    for each (item in V_OUTQ) {
+        list_push(out, bytes_to_hexstr(str_to_stream(item)))
+    }
+    list_push(out, `bell:` + to_string(V_BELLS))
+    var list uk = V_UNK
+    if (list_size(uk) > 0) {
+        list_push(out, `unknown:` + to_string(list_size(uk)))
+        for each (u in uk) {
+            list_push(out, u)
+        }
+    }
+    var string s = ``
+    var int k = 0
+    while (k < list_size(out)) {
+        if (k > 0) { s = s + chr(10) }
+        s = s + list_get(out, k)
+        k = k + 1
+    }
+    return s
+}
+
+function v_or_dash(string s) :
+{
+    if (str_len(s) == 0) { return `-` }
+    return s
+}
+
+function v_pal_ovr_line() :
+{
+    var string s = ``
+    var int i = 0
+    while (i < 256) {
+        var any v = dict_get(V_PAL_OVR, to_string(i))
+        if (type_of(v) == `string`) {
+            s = s + ` ` + to_string(i) + `=` + v
+        }
+        i = i + 1
+    }
+    if (str_len(s) == 0) { return `-` }
+    return s
+}
+
+function v_render_row(dict row) :
+{
+    var string s = ``
+    for each (r in dict_get(row, `runs`)) {
+        var int fg = dict_get(r, `fg`)
+        var int bg = dict_get(r, `bg`)
+        var int a = dict_get(r, `a`)
+        if (fg == -1 and bg == -1 and a == 0) {
+            s = s + dict_get(r, `t`)
+        } else {
+            s = s + dict_get(r, `t`) + `{` + v_style(fg) + `;` + v_style(bg) + `;` + v_attrs(a) + `}`
+        }
+    }
+    if (dict_get(row, `wrapped`) == 1) {
+        s = s + `{W}`
+    }
+    return s
+}
+
+function v_style(int v) :
+{
+    if (v == -1) { return `d` }
+    if (v >= 0 and v < 256) { return `p` + to_string(v) }
+    var stream b = stream_new()
+    stream_push(b, bit_and(bit_shr(v, 16), 255))
+    stream_push(b, bit_and(bit_shr(v, 8), 255))
+    stream_push(b, bit_and(v, 255))
+    return `#` + stream_to_hexstr(b)
+}
+
+function v_attrs(int a) :
+{
+    var string s = ``
+    if (bit_and(a, bit_shl(1, 1)) != 0) { s = s + `b` }
+    if (bit_and(a, bit_shl(1, 2)) != 0) { s = s + `d` }
+    if (bit_and(a, bit_shl(1, 3)) != 0) { s = s + `i` }
+    if (bit_and(a, bit_shl(1, 4)) != 0) { s = s + `u` }
+    if (bit_and(a, bit_shl(1, 5)) != 0) { s = s + `l` }
+    if (bit_and(a, bit_shl(1, 7)) != 0) { s = s + `r` }
+    if (bit_and(a, bit_shl(1, 8)) != 0) { s = s + `s` }
+    if (bit_and(a, bit_shl(1, 9)) != 0) { s = s + `x` }
+    if (str_len(s) == 0) { return `-` }
+    return s
+}
+
+// ==================== （重建段）SGR / DECSTBM / TBC / DECSC / 光标 / 擦除 / OSC / 备用屏 ====================
+
+function v_sgr() :
+{
+    var int n = list_size(V_PNUM)
+    if (n == 0) {
+        n = 1
+    }
+    var int i = 0
+    var int c = 0
+    while (i < n) {
+        c = 0
+        if (i < list_size(V_PNUM)) {
+            c = list_get(V_PNUM, i)
+        }
+        if (c == 0) {
+            V_PEN_FG = -1
+            V_PEN_BG = -1
+            V_PEN_A = 0
+        } else if (c >= 1 and c <= 9) {
+            V_PEN_A = bit_or(V_PEN_A, bit_shl(1, c))
+        } else if (c >= 21 and c <= 29) {
+            var int off = c - 20
+            if (c == 22) {
+                V_PEN_A = bit_and(V_PEN_A, bit_not(bit_shl(1, 1)))
+            }
+            V_PEN_A = bit_and(V_PEN_A, bit_not(bit_shl(1, off)))
+        } else if (c >= 30 and c <= 37) {
+            V_PEN_FG = c - 30
+        } else if (c == 39) {
+            V_PEN_FG = -1
+        } else if (c >= 40 and c <= 47) {
+            V_PEN_BG = c - 40
+        } else if (c == 49) {
+            V_PEN_BG = -1
+        } else if (c >= 90 and c <= 97) {
+            V_PEN_FG = c - 90 + 60
+        } else if (c >= 100 and c <= 107) {
+            V_PEN_BG = c - 100 + 60
+        } else if (c == 38 or c == 48) {
+            var int mode = 0
+            if (i + 1 <= n - 1) {
+                mode = list_get(V_PNUM, i + 1)
+            }
+            if (mode == 2 and i + 4 <= n - 1) {
+                var int r = list_get(V_PNUM, i + 2)
+                var int g = list_get(V_PNUM, i + 3)
+                var int b = list_get(V_PNUM, i + 4)
+                var int packed = 16777216 + r * 65536 + g * 256 + b
+                if (c == 38) {
+                    V_PEN_FG = packed
+                } else {
+                    V_PEN_BG = packed
+                }
+                i = i + 4
+            } else {
+                var int idx = 0
+                if (i + 2 <= n - 1) {
+                    idx = list_get(V_PNUM, i + 2)
+                }
+                if (c == 38) {
+                    V_PEN_FG = idx
+                } else {
+                    V_PEN_BG = idx
+                }
+                i = i + 2
+            }
+        }
+        i = i + 1
+    }
+    return 0
+}
+
+function v_decstbm() :
+{
+    var int t = v_p(0)
+    var int b = v_p(1)
+    if (t <= 0) {
+        t = 1
+    }
+    if (b <= 0) {
+        b = V_ROWS
+    }
+    if (t < 1) {
+        t = 1
+    }
+    if (b > V_ROWS) {
+        b = V_ROWS
+    }
+    if (b - t < 1) {
+        return 0
+    }
+    V_RT = t - 1
+    V_RB = b - 1
+    if (V_DECOM == 1) {
+        V_CY = V_RT
+    } else {
+        V_CY = 0
+    }
+    V_CX = 0
+    V_WRAP = 0
+    v_dirty_all()
+    return 0
+}
+
+function v_tbc() :
+{
+    var int mode = v_p(0)
+    if (mode == 0) {
+        set_remove(V_TABS, V_CX)
+    }
+    if (mode == 3) {
+        V_TABS = set_new()
+    }
+    if (mode == 5) {
+        V_TABS = set_new()
+    }
+    return 0
+}
+
+function v_hts() :
+{
+    set_add(V_TABS, V_CX)
+    return 0
+}
+
+// DECSC/DECRC（含 charset）
+function v_decsc() :
+{
+    dict_set(V_SAVE, `cy`, V_CY)
+    dict_set(V_SAVE, `cx`, V_CX)
+    dict_set(V_SAVE, `fg`, V_PEN_FG)
+    dict_set(V_SAVE, `bg`, V_PEN_BG)
+    dict_set(V_SAVE, `a`, V_PEN_A)
+    dict_set(V_SAVE, `g0`, V_G0)
+    dict_set(V_SAVE, `g1`, V_G1)
+    dict_set(V_SAVE, `gl`, V_GL)
+    return 0
+}
+
+function v_decrc() :
+{
+    if (dict_size(V_SAVE) == 0) {
+        return 0
+    }
+    V_CY = dict_get(V_SAVE, `cy`)
+    V_CX = dict_get(V_SAVE, `cx`)
+    V_PEN_FG = dict_get(V_SAVE, `fg`)
+    V_PEN_BG = dict_get(V_SAVE, `bg`)
+    V_PEN_A = dict_get(V_SAVE, `a`)
+    V_G0 = dict_get(V_SAVE, `g0`)
+    V_G1 = dict_get(V_SAVE, `g1`)
+    V_GL = dict_get(V_SAVE, `gl`)
+    V_WRAP = 0
+    v_dirty_all()
+    return 0
+}
+
+function v_cup(int r, int c) :
+{
+    v_cup_y(r)
+    v_cup_x(c)
+    V_WRAP = 0
+    return 0
+}
+
+function v_cup_y(int r) :
+{
+    if (V_DECOM == 1) {
+        if (r < V_RT) {
+            r = V_RT
+        }
+        if (r > V_RB) {
+            r = V_RB
+        }
+    } else {
+        if (r < 0) {
+            r = 0
+        }
+        if (r >= V_ROWS) {
+            r = V_ROWS - 1
+        }
+    }
+    V_CY = r
+    return 0
+}
+
+function v_cup_x(int c) :
+{
+    if (c < 0) {
+        c = 0
+    }
+    if (c >= V_COLS) {
+        c = V_COLS - 1
+    }
+    V_CX = c
+    V_WRAP = 0
+    return 0
+}
+
+function v_ed(int mode) :
+{
+    if (mode == 0) {
+        v_el(0)
+        var int r = V_CY + 1
+        while (r < V_ROWS) {
+            v_erase_row(list_get(v_grid(), r))
+            r = r + 1
+        }
+        return 0
+    }
+    if (mode == 1) {
+        v_el(1)
+        var int r2 = 0
+        while (r2 < V_CY) {
+            v_erase_row(list_get(v_grid(), r2))
+            r2 = r2 + 1
+        }
+        return 0
+    }
+    if (mode == 2) {
+        var int r3 = 0
+        while (r3 < V_ROWS) {
+            v_erase_row(list_get(v_grid(), r3))
+            r3 = r3 + 1
+        }
+        return 0
+    }
+    if (mode == 3) {
+        V_SB = list_new()
+        V_SB_TOP = 0
+        return 0
+    }
+    return 0
+}
+
+function v_el(int mode) :
+{
+    if (mode != 0 and mode != 1 and mode != 2) {
+        v_unknown_byte(75)
+        return 0
+    }
+    var dict row = v_grid_row(V_CY)
+    if (mode == 0) {
+        v_erase_cells(row, V_CX, V_COLS)
+    }
+    if (mode == 1) {
+        v_erase_cells(row, 0, V_CX + 1)
+    }
+    if (mode == 2) {
+        v_erase_cells(row, 0, V_COLS)
+    }
+    return 0
+}
+
+function v_erase_row(dict row) :
+{
+    v_erase_cells(row, 0, V_COLS)
+    return 0
+}
+
+function v_erase_cells(dict row, int c0, int c1) :
+{
+    var int c = c0
+    while (c < c1 and c < V_COLS) {
+        v_set_cell(row, c, ` `, 1, -1, -1, 0, 1)
+        c = c + 1
+    }
+    v_mark_dirty(row)
+    return 0
+}
+
+function v_ich(int n) :
+{
+    if (n <= 0) {
+        n = 1
+    }
+    // IRM 只记录；插入操作按覆盖执行（golden 锁）
+    var dict row = v_grid_row(V_CY)
+    var int c = V_CX
+    var int left = n
+    while (c < V_COLS and left > 0) {
+        v_set_cell(row, c, ` `, 1, V_PEN_FG, V_PEN_BG, V_PEN_A, 1)
+        c = c + 1
+        left = left - 1
+    }
+    v_mark_dirty(row)
+    return 0
+}
+
+function v_dch(int n) :
+{
+    if (n <= 0) {
+        n = 1
+    }
+    var dict row = v_grid_row(V_CY)
+    if (V_CX >= v_row_cols(row)) {
+        return 0
+    }
+    var list cells = v_row_cells(row)
+    var list out = list_new()
+    var int i = 0
+    while (i < V_CX and i < list_size(cells)) {
+        list_push(out, list_get(cells, i))
+        i = i + 1
+    }
+    var int j = V_CX + n
+    while (j < list_size(cells)) {
+        list_push(out, list_get(cells, j))
+        j = j + 1
+    }
+    v_row_rebuild(row, out)
+    v_mark_dirty(row)
+    return 0
+}
+
+function v_row_cells(dict row) :
+{
+    var list out = list_new()
+    for each (r in dict_get(row, `runs`)) {
+        if (dict_get(r, `m`) == 1) {
+            var string t = dict_get(r, `t`)
+            var int k = 1
+            while (k <= str_len(t)) {
+                var dict c = dict_new()
+                dict_set(c, `t`, str_sub(t, k - 1, 1))
+                dict_set(c, `w`, 1)
+                dict_set(c, `fg`, dict_get(r, `fg`))
+                dict_set(c, `bg`, dict_get(r, `bg`))
+                dict_set(c, `a`, dict_get(r, `a`))
+                dict_set(c, `m`, 1)
+                list_push(out, c)
+                k = k + 1
+            }
+        } else {
+            list_push(out, r)
+        }
+    }
+    return out
+}
+
+function v_row_rebuild(dict row, list cells) :
+{
+    var list runs = list_new()
+    var int i = 0
+    while (i < list_size(cells)) {
+        var dict c = list_get(cells, i)
+        if (list_size(runs) > 0) {
+            var dict last = list_get(runs, list_size(runs) - 1)
+            if (dict_get(last, `m`) == 1 and dict_get(c, `m`) == 1 and dict_get(last, `fg`) == dict_get(c, `fg`) and dict_get(last, `bg`) == dict_get(c, `bg`) and dict_get(last, `a`) == dict_get(c, `a`)) {
+                dict_set(last, `t`, dict_get(last, `t`) + dict_get(c, `t`))
+                dict_set(last, `w`, dict_get(last, `w`) + dict_get(c, `w`))
+                i = i + 1
+                continue
+            }
+        }
+        var dict nr = v_run()
+        dict_set(nr, `t`, dict_get(c, `t`))
+        dict_set(nr, `fg`, dict_get(c, `fg`))
+        dict_set(nr, `bg`, dict_get(c, `bg`))
+        dict_set(nr, `a`, dict_get(c, `a`))
+        dict_set(nr, `w`, dict_get(c, `w`))
+        dict_set(nr, `m`, dict_get(c, `m`))
+        list_push(runs, nr)
+        i = i + 1
+    }
+    dict_set(row, `runs`, runs)
+    return 0
+}
+
+function v_il(int n) :
+{
+    if (n <= 0) {
+        n = 1
+    }
+    if (V_CY < V_RT or V_CY > V_RB) {
+        return 0
+    }
+    var list g = v_grid()
+    var int i = 0
+    var dict r = dict_new()
+    while (i < n) {
+        r = list_get(g, V_RB)
+        dict_set(r, `runs`, list_new())
+        list_remove(g, V_RB)
+        list_insert(g, V_CY, r)
+        v_mark_dirty(r)
+        i = i + 1
+    }
+    return 0
+}
+
+function v_dl(int n) :
+{
+    if (n <= 0) {
+        n = 1
+    }
+    if (V_CY < V_RT or V_CY > V_RB) {
+        return 0
+    }
+    var list g = v_grid()
+    var int i = 0
+    var dict r = dict_new()
+    while (i < n) {
+        r = list_get(g, V_CY)
+        dict_set(r, `runs`, list_new())
+        dict_set(r, `wrapped`, 0)
+        list_remove(g, V_CY)
+        list_insert(g, V_RB, r)
+        v_mark_dirty(r)
+        i = i + 1
+    }
+    return 0
+}
+
+// —— OSC / DCS ——
+
+function v_osc_start() :
+{
+    V_STATE = S_OSC
+    V_OSC = ``
+    return 0
+}
+
+function v_osc_byte(int cp) :
+{
+    if (cp == 7) {
+        v_osc_end()
+        V_STATE = S_GROUND
+        return 0
+    }
+    if (cp == 27) {
+        V_STATE = S_ESC
+        return 0
+    }
+    if (cp >= 128 and cp <= 159) {
+        v_osc_end()
+        V_STATE = S_GROUND
+        return 0
+    }
+    V_OSC = V_OSC + chr(cp)
+    return 0
+}
+
+function v_dcs_start() :
+{
+    V_STATE = S_DCS_IGNORE
+    return 0
+}
+
+function v_dcs_byte(int cp) :
+{
+    if (cp == 27) {
+        V_STATE = S_ESC
+        return 0
+    }
+    if (cp >= 128 and cp <= 159) {
+        V_STATE = S_GROUND
+        return 0
+    }
+    return 0
+}
+
+function v_osc_end() :
+{
+    var int semi = str_find(V_OSC, `;`)
+    var string code = V_OSC
+    var string data = ``
+    if (semi >= 0) {
+        code = str_sub(V_OSC, 0, semi)
+        data = str_sub(V_OSC, semi + 1, str_len(V_OSC) - semi - 1)
+    }
+    var int id = to_int(code)
+    if (id == 0 or id == 2) {
+        V_TITLE = data
+        return 0
+    }
+    if (id == 4) {
+        v_osc_palette(data)
+        return 0
+    }
+    if (id == 10) {
+        V_OSC_FG = data
+        return 0
+    }
+    if (id == 11) {
+        V_OSC_BG = data
+        return 0
+    }
+    if (id == 12) {
+        V_OSC_CUR = data
+        return 0
+    }
+    if (id == 104) {
+        if (data == ``) {
+            V_PAL = list_new()
+            list_extend(V_PAL, V_PAL0)
+            V_PAL_OVR = dict_new()
+        }
+        return 0
+    }
+    if (id == 110) {
+        V_OSC_FG = ``
+        return 0
+    }
+    if (id == 111) {
+        V_OSC_BG = ``
+        return 0
+    }
+    if (id == 112) {
+        V_OSC_CUR = ``
+        return 0
+    }
+    if (id == 52) {
+        list_push(V_UNK, `osc52`)
+        return 0
+    }
+    list_push(V_UNK, `osc` + code)
+    return 0
+}
+
+function v_osc_palette(string data) :
+{
+    var list parts = str_split(data, `;`)
+    var int i = 0
+    while (i + 1 < list_size(parts)) {
+        var int idx = to_int(list_get(parts, i))
+        var string spec = str_lower(list_get(parts, i + 1))
+        if (str_find(spec, `rgb:`) == 0) {
+            spec = str_replace_all(str_sub(spec, 4, str_len(spec) - 4), `/`, ``)
+        }
+        if (str_find(spec, `#`) == 0) {
+            spec = str_sub(spec, 1, str_len(spec) - 1)
+        }
+        if (idx >= 0 and idx < 256 and str_len(spec) == 6) {
+            while (list_size(V_PAL) <= idx) {
+                list_push(V_PAL, `ffffff`)
+            }
+            list_set(V_PAL, idx, spec)
+            dict_set(V_PAL_OVR, to_string(idx), spec)
+        }
+        i = i + 2
+    }
+    return 0
+}
+
+// —— 备用屏 ——
+
+function v_alt_screen(int mode, int on) :
+{
+    if (on == 1) {
+        if (V_ON_ALT == 1) {
+            return 0
+        }
+        if (mode == 1049) {
+            v_decsc()
+        }
+        if (V_SB_CAP > 0) {
+            var int r = 0
+            while (r < V_ROWS) {
+                v_sb_push(list_get(V_MAIN, r))
+                r = r + 1
+            }
+        }
+        V_ON_ALT = 1
+        V_ALT47 = mode
+        v_grid_clear_alt()
+        V_CY = 0
+        V_CX = 0
+        V_WRAP = 0
+        v_dirty_all()
+        return 0
+    }
+    if (V_ON_ALT == 0) {
+        return 0
+    }
+    if (V_ALT47 != mode) {
+        return 0
+    }
+    V_ON_ALT = 0
+    V_ALT47 = 0
+    v_grid_clear_alt()
+    if (mode == 1049) {
+        v_decrc()
+    }
+    v_dirty_all()
+    return 0
+}
+
+function v_grid_clear() :
+{
+    var int r = 0
+    while (r < V_ROWS) {
+        v_erase_row(list_get(v_grid(), r))
+        r = r + 1
+    }
+    return 0
+}
+
+function v_grid_clear_alt() :
+{
+    var int r = 0
+    while (r < V_ROWS) {
+        v_erase_row(list_get(V_ALT, r))
+        r = r + 1
+    }
+    return 0
+}

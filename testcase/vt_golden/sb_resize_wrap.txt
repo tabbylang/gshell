@@ -1,0 +1,36 @@
+title:-
+cursor:2,9 visible=1
+modes:7 25 
+osc: fg=- bg=- cur=-
+pal:-
+screen:
+ignore
+      row
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+scrollback:
+outq:
+77696e646f775f6368616e6765
+bell:0
+unknown:1
+74

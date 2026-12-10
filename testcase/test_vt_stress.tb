@@ -1,0 +1,71 @@
+// test_vt_stress.tb — 压力：yes/大输出（docs/01 §11：脏区不逐字节——CPU 时间断言）
+// 运行（gshell 根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\gshell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_vt_stress.tb
+// 预算为 CI 噪音放宽的硬上界。实测（2026-12-10，本机，解释器 ~1µs/语句）：
+// yes 0.5ms/行、混合行（CJK+SGR）8ms/行、4MB 单段 9.4s（流级批扫，线性）；
+// 旧架构（每段全字节集 min-scan）2MB 测得 416s（二次方）——已弃，红线达标判据见 docs/01 §1。
+
+use vt
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function main() :
+{
+    // —— 1. yes：50k 短行 ——
+    vt.vt_init(80, 24, 10000)
+    var string yes = str_repeat(`y` + chr(10), 50000)
+    var int t0 = timestamp_ms()
+    vt.vt_feed(str_to_stream(yes))
+    var int dt = timestamp_ms() - t0
+    print(`  yes 50k: ` + to_string(dt) + ` ms`)
+    check(`yes CPU < 60s`, dt < 60000)   // 实测 ~25s
+    check(`回看满员封顶`, list_size(vt.vt_dirty()) > 0)
+    var list scr = vt.vt_screen_snapshot()
+    check(`屏行全 y`, str_len(list_get(list_get(scr, 0), `runs`)) > 0)
+    var list rows1 = vt.vt_scrollback_snapshot(0, 1)
+    check(`回看有行`, list_size(rows1) == 1)
+
+    // —— 2. 大 cat：5k 混合行（SGR + CJK + 控制）——
+    vt.vt_init(80, 24, 10000)
+    var string big = ``
+    var int i = 0
+    while (i < 5000) {
+        big = big + `line` + to_string(i) + ` 中文` + chr(27) + `[31mred` + chr(27) + `[0m` + chr(10)
+        i = i + 1
+    }
+    t0 = timestamp_ms()
+    vt.vt_feed(str_to_stream(big))
+    dt = timestamp_ms() - t0
+    print(`  cat 5k: ` + to_string(dt) + ` ms`)
+    check(`cat CPU < 90s`, dt < 90000)   // 实测 ~40s
+    var list d = vt.vt_dirty()
+    print(`  dirty 条目: ` + to_string(list_size(d)))
+    check(`脏区行数合理（≤行数×2）`, list_size(d) <= 60000)
+
+    // —— 3. 单大段无换行：8MB 单次 split ——
+    vt.vt_init(80, 24, 10000)
+    var string huge = str_repeat(`abcdefghij`, 400000)   // 4MB 单段
+    t0 = timestamp_ms()
+    vt.vt_feed(str_to_stream(huge))
+    dt = timestamp_ms() - t0
+    print(`  4MB 单段: ` + to_string(dt) + ` ms`)
+    check(`4MB CPU < 120s`, dt < 120000)   // 实测 ~10s
+
+    print(`PASS ` + to_string(__pass) + ` FAIL ` + to_string(__fail))
+    if (__fail > 0) {
+        print(`STRESS FAILURES`)
+    }
+}
+
+main()

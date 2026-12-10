@@ -1,0 +1,58 @@
+title:-
+cursor:0,1 visible=1
+modes:7 25 1049 
+osc: fg=- bg=- cur=-
+pal:-
+screen:
+vim~                                                                            
+    ~                                                                           
+      -- INSERT --{d;d;r}                                                              
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+                                                                                
+scrollback:
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+outq:
+-
+bell:0

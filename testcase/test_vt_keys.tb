@@ -1,0 +1,123 @@
+// test_vt_keys.tb — 键码表逐条单测（docs/01 §6/§7 定稿表）
+// 运行（gshell 根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\gshell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_vt_keys.tb
+
+use vt
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function eq(name, got, want) :
+{
+    check(name, got == want)
+}
+
+// mods 实测位掩码：shift=1 ctrl=64 alt=256 primary=1024
+var int M_SHIFT = 1
+var int M_CTRL = 64
+var int M_ALT = 256
+var int M_CMD = 1024
+
+var string ESC = ``
+
+function main() :
+{
+    ESC = chr(27)
+    vt.vt_init(80, 24, 500)
+
+    // —— 普通模式 ——
+    eq(`up`, vt.vt_encode_key(`up`, 0), ESC + `[A`)
+    eq(`down`, vt.vt_encode_key(`down`, 0), ESC + `[B`)
+    eq(`right`, vt.vt_encode_key(`right`, 0), ESC + `[C`)
+    eq(`left`, vt.vt_encode_key(`left`, 0), ESC + `[D`)
+    eq(`home`, vt.vt_encode_key(`home`, 0), ESC + `OH`)
+    eq(`end`, vt.vt_encode_key(`end`, 0), ESC + `OF`)
+    eq(`insert`, vt.vt_encode_key(`insert`, 0), ESC + `[2~`)
+    eq(`delete`, vt.vt_encode_key(`delete`, 0), ESC + `[3~`)
+    eq(`pageup`, vt.vt_encode_key(`pageup`, 0), ESC + `[5~`)
+    eq(`pagedown`, vt.vt_encode_key(`pagedown`, 0), ESC + `[6~`)
+    eq(`backspace`, vt.vt_encode_key(`backspace`, 0), chr(127))
+    eq(`return`, vt.vt_encode_key(`return`, 0), chr(13))
+    eq(`tab`, vt.vt_encode_key(`tab`, 0), chr(9))
+    eq(`shift+tab`, vt.vt_encode_key(`tab`, M_SHIFT), ESC + `[Z`)
+    eq(`escape`, vt.vt_encode_key(`escape`, 0), ESC)
+    eq(`f1`, vt.vt_encode_key(`f1`, 0), ESC + `OP`)
+    eq(`f2`, vt.vt_encode_key(`f2`, 0), ESC + `OQ`)
+    eq(`f3`, vt.vt_encode_key(`f3`, 0), ESC + `OR`)
+    eq(`f4`, vt.vt_encode_key(`f4`, 0), ESC + `OS`)
+    eq(`f5`, vt.vt_encode_key(`f5`, 0), ESC + `[15~`)
+    eq(`f6`, vt.vt_encode_key(`f6`, 0), ESC + `[17~`)
+    eq(`f7`, vt.vt_encode_key(`f7`, 0), ESC + `[18~`)
+    eq(`f8`, vt.vt_encode_key(`f8`, 0), ESC + `[19~`)
+    eq(`f9`, vt.vt_encode_key(`f9`, 0), ESC + `[20~`)
+    eq(`f10`, vt.vt_encode_key(`f10`, 0), ESC + `[21~`)
+    eq(`f11`, vt.vt_encode_key(`f11`, 0), ESC + `[23~`)
+    eq(`f12`, vt.vt_encode_key(`f12`, 0), ESC + `[24~`)
+
+    // —— Ctrl / Shift / Alt ——
+    eq(`ctrl+a`, vt.vt_encode_key(`a`, M_CTRL), chr(1))
+    eq(`ctrl+z`, vt.vt_encode_key(`z`, M_CTRL), chr(26))
+    eq(`shift+a`, vt.vt_encode_key(`a`, M_SHIFT), `A`)
+    eq(`a`, vt.vt_encode_key(`a`, 0), `a`)
+    eq(`alt+a`, vt.vt_encode_key(`a`, M_ALT), ESC + `a`)
+    eq(`alt+up`, vt.vt_encode_key(`up`, M_ALT), ESC + ESC + `[A`)
+    eq(`ctrl+shift+a`, vt.vt_encode_key(`a`, bit_or(M_CTRL, M_SHIFT)), chr(1))
+
+    // —— DECCKM 切换（喂 feed 开模式）——
+    vt.vt_feed(str_to_stream(ESC + `[?1h`))
+    eq(`decckm up`, vt.vt_encode_key(`up`, 0), ESC + `OA`)
+    eq(`decckm left`, vt.vt_encode_key(`left`, 0), ESC + `OD`)
+    eq(`decckm home`, vt.vt_encode_key(`home`, 0), ESC + `OH`)
+    eq(`decckm f1`, vt.vt_encode_key(`f1`, 0), ESC + `OP`)
+    vt.vt_feed(str_to_stream(ESC + `[?1l`))
+    eq(`decckm off up`, vt.vt_encode_key(`up`, 0), ESC + `[A`)
+
+    // —— 括号粘贴 ——
+    eq(`paste off`, vt.vt_encode_paste(`hi`), `hi`)
+    vt.vt_feed(str_to_stream(ESC + `[?2004h`))
+    eq(`paste on`, vt.vt_encode_paste(`hi`), ESC + `[200~hi` + ESC + `[201~`)
+    vt.vt_feed(str_to_stream(ESC + `[?2004l`))
+    eq(`paste off2`, vt.vt_encode_paste(`hi`), `hi`)
+
+    // —— 鼠标（SGR）——
+    var dict ev = dict_new()
+    dict_set(ev, `btn`, 0)
+    dict_set(ev, `col`, 10)
+    dict_set(ev, `row`, 5)
+    dict_set(ev, `press`, 1)
+    dict_set(ev, `drag`, 0)
+    eq(`mouse off`, vt.vt_encode_mouse(ev), ``)
+    vt.vt_feed(str_to_stream(ESC + `[?1000;1006h`))
+    eq(`mouse press`, vt.vt_encode_mouse(ev), ESC + `[<0;10;5M`)
+    dict_set(ev, `press`, 0)
+    eq(`mouse release`, vt.vt_encode_mouse(ev), ESC + `[<0;10;5m`)
+    dict_set(ev, `drag`, 1)
+    eq(`mouse drag (1000→no 32)`, vt.vt_encode_mouse(ev), ESC + `[<0;10;5m`)
+    dict_set(ev, `press`, 1)
+    dict_set(ev, `drag`, 0)
+    dict_set(ev, `btn`, 64)
+    eq(`mouse wheel up`, vt.vt_encode_mouse(ev), ESC + `[<64;10;5M`)
+    vt.vt_feed(str_to_stream(ESC + `[?1002h`))
+    dict_set(ev, `drag`, 1)
+    dict_set(ev, `btn`, 0)
+    eq(`mouse drag1002`, vt.vt_encode_mouse(ev), ESC + `[<32;10;5M`)
+    vt.vt_feed(str_to_stream(ESC + `[?1000;1002l`))
+    eq(`mouse all off`, vt.vt_encode_mouse(ev), ``)
+
+    print(`PASS ` + to_string(__pass) + ` FAIL ` + to_string(__fail))
+    if (__fail > 0) {
+        print(`KEY TEST FAILURES`)
+    }
+}
+
+main()

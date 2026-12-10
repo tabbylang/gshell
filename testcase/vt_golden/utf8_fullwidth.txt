@@ -1,0 +1,34 @@
+title:-
+cursor:0,10 visible=1
+modes:7 25 
+osc: fg=- bg=- cur=-
+pal:-
+screen:
+ａｂ（）￥
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+scrollback:
+outq:
+-
+bell:0

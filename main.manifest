@@ -21,5 +21,6 @@ mod=agent_client
 mod=tasks
 mod=config
 mod=ansi
+mod=vt
 dep=gui static
 dep_path=../../Tabby/bin/stdlib

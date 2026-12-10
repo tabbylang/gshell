@@ -1,0 +1,112 @@
+// test_vt_golden.tb — vt golden 回放（docs/01 §11 配额；vt_design.md §10 格式）
+// 运行（gshell 根目录）：$env:TABBY_PATH="D:\GitHub\Tabby-Projects\gshell"; D:\GitHub\Tabby\bin\vm.exe testcase\test_vt_golden.tb [-w]
+// 每例：fresh vt（80×24，回看 500）→ feed .in → vt.vt_canonical() 全文比对 .txt；-w 重写期望。
+// 期望文件生成后必须逐条人工复核（判点见 tools/gen_vt_golden.py 注释）。
+
+use vt
+
+var int __pass = 0
+var int __fail = 0
+var int WRITE = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function hexc(s) :
+{
+    return bytes_to_hexstr(str_to_stream(s))
+}
+
+function str_end_with(s, t) :
+{
+    var int ls = str_len(s)
+    var int lt = str_len(t)
+    if (lt > ls) {
+        return 0
+    }
+    if (str_sub(s, ls - lt, lt) == t) {
+        return 1
+    }
+    return 0
+}
+
+function first_diff(a, b) :
+{
+    var int i = 1
+    var int la = str_len(a)
+    var int lb = str_len(b)
+    while (i <= la and i <= lb) {
+        if (str_sub(a, i - 1, 1) != str_sub(b, i - 1, 1)) {
+            print(`    pos ` + to_string(i) + `: got ` + hexc(str_sub(a, i - 1, 1)) + ` want ` + hexc(str_sub(b, i - 1, 1)))
+            return 0
+        }
+        i = i + 1
+    }
+    print(`    len diff: got ` + to_string(la) + ` want ` + to_string(lb))
+    return 0
+}
+
+function str_trim_eq(a, b) :
+{
+    var string bb = b
+    while (str_len(bb) > 0 and str_end_with(bb, chr(10)) == 1) {
+        bb = str_sub(bb, 0, str_len(bb) - 1)
+    }
+    if (a == bb) {
+        return 1
+    }
+    return first_diff(a, bb)
+}
+
+// ==================== 主流程 ====================
+
+var list gargs = args()
+if (list_size(gargs) > 0) {
+    if (list_get(gargs, 0) == `-w`) {
+        WRITE = 1
+    }
+}
+
+var string gdir = `testcase/vt_golden`
+var string dl = dir_list(gdir)
+if (str_len(dl) == 0) {
+    print(`no golden dir?`)
+    __fail = __fail + 1
+}
+
+var list names = str_split(dl, `,`)
+var int ncases = 0
+for each (nm in names) {
+    if (str_find(nm, `.in`) < 0) {
+        continue
+    }
+    ncases = ncases + 1
+    var string base = str_sub(nm, 0, str_len(nm) - 3)
+    vt.vt_init(80, 24, 500)
+    var stream s = file_read_stream(gdir + `/` + nm)
+    vt.vt_feed(s)
+    if (str_find(base, `resize`) >= 0) {
+        vt.vt_resize(40, 12)
+    }
+    var string got = vt.vt_canonical()
+    var string gp = gdir + `/` + base + `.txt`
+    if (WRITE == 1) {
+        file_write(gp, got)
+    } else {
+        var string want = file_read(gp)
+        check(base, str_trim_eq(got, want))
+    }
+}
+print(`cases: ` + to_string(ncases))
+print(`PASS ` + to_string(__pass) + ` FAIL ` + to_string(__fail))
+if (__fail > 0) {
+    print(`GOLDEN FAILURES`)
+}

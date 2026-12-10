@@ -1,0 +1,34 @@
+title:-
+cursor:0,8 visible=1
+modes:7 25 
+osc: fg=- bg=- cur=-
+pal: 5=aabbcc
+screen:
+PALETTE5{p5;d;-}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+scrollback:
+outq:
+-
+bell:0

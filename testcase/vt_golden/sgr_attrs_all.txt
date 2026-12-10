@@ -1,0 +1,34 @@
+title:-
+cursor:0,8 visible=1
+modes:7 25 
+osc: fg=- bg=- cur=-
+pal:-
+screen:
+all{d;d;bdiulrsx}reset
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+scrollback:
+outq:
+-
+bell:0

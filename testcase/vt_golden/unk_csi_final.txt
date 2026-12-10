@@ -1,0 +1,37 @@
+title:-
+cursor:0,4 visible=1
+modes:7 25 
+osc: fg=- bg=- cur=-
+pal:-
+screen:
+pure
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+scrollback:
+outq:
+-
+bell:0
+unknown:2
+mode1045
+mode77
