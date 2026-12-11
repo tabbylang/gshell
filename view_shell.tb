@@ -812,6 +812,10 @@ function vs_session_start(string label) :
 
 function vs_session_stop() :
 {
+    // 会话任务收尾（G4）：shell 任务置 done，否则 Tasks 页永远挂着一条「活动」会话
+    if (TASK_ID >= 0) {
+        tasks.tasks_set_state(TASK_ID, `done`)
+    }
     TASK_ID = -1
     return 1
 }

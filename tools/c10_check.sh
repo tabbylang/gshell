@@ -15,9 +15,10 @@ elif [ -d "$ROOT/../myssh/.git" ]; then
 else
     SHELL_REPO="$ROOT/../Shell"
 fi
-# 基线提交：5e76c1c = 5f3df6b + 同进程二次连接修复（crypto session_id 重置）。
-# gshell G2 发现该快照 bug，按 docs/00 §10 ADR-1 双打纪律回灌 myssh 并 bump 基线于此。
-BASE=5e76c1c
+# 基线提交：3e8bd84 = 5e76c1c + shfs 下载终结判定修复（exit-status 可先于缓冲数据到达——
+# gshell G3 live 发现文件静默截断，按 docs/00 §10 ADR-1 双打纪律回灌 myssh 并 bump 基线于此。
+# 前史：5e76c1c = 5f3df6b + 同进程二次连接修复（crypto session_id 重置，G2 双打）。
+BASE=3e8bd84
 
 FILES="ssh_wire.tb ssh_crypto.tb ssh_transport.tb ssh_keys.tb ssh_auth.tb
 ssh_channel.tb ssh_conn.tb sftp.tb shfs.tb scp.tb fwd.tb

@@ -1,2 +1,5 @@
 .tbc/
 *.t
+testcase/g3_dl/
+testcase/g3_dl2/
+testcase/g3_mock_dl/

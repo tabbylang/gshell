@@ -554,6 +554,7 @@ function shfs_start_download(remote, local, size, timeout_ms) :
     dict_set(x, `remote`, to_string(remote))
     dict_set(x, `total`, total)
     dict_set(x, `exit`, -1)
+    dict_set(x, `eof`, 0)
     dict_set(x, `first`, 1)
     dict_set(SHFS_XFER, to_string(task), x)
     return task
@@ -701,12 +702,21 @@ function shfs_poll_down(key, x) :
         if (kind == `exit_status`) {
             dict_set(x, `exit`, dict_get(e, `code`))
         }
+        if (kind == `eof`) {
+            dict_set(x, `eof`, 1)
+        }
         if (kind == `close`) {
             closed = 1
         }
         i = i + 1
     }
-    if (closed == 1 || dict_get(x, `exit`) >= 0 || shfs_chan_gone(id) == 1) {
+    // 终结判定只认 CLOSE / EOF+exit / 通道消亡，绝不单独认 exit_status：
+    //   OpenSSH 服务端把命令输出缓存在通道缓冲里，命令退出被收割后 exit-status 直接写 socket——
+    //   客户端消费慢（TCP 背压）时 exit-status 会抢在尚未刷出的 CHANNEL_DATA 之前到达
+    //   （实测 wire 序 data×2, exit-status(0), data×30, eof, close；gshell G3 live 发现）。
+    //   RFC 4254 对 exit-status 仅是 MAY、无相对数据的次序保证；EOF 之后不得再有数据（§5.3），
+    //   故 EOF（且已记 exit）或 CLOSE 才是数据结束的可信信号。按 exit 提前收尾 = 文件静默截断。
+    if (closed == 1 || (dict_get(x, `eof`) == 1 && dict_get(x, `exit`) >= 0) || shfs_chan_gone(id) == 1) {
         shfs_finish_down(key, x)
     }
     return 0

@@ -1,0 +1,688 @@
+// view_ports.tb — Ports 页（docs/03 §4，G4）：转发规则管理（-L/-R/-D，fwd 快照）GUI。
+//
+// 布局：工具条（添加规则…/编辑/停用启用/删除 + 计数标签）→ 面板区（msg/confirm/form 三态
+// 互换，单帧只显示其一——docs/02 §6 页内态纪律）→ 规则 listbox（行 = 文本拼接，N4）。
+// 数据面：fwd_rules_snapshot 每 render tick 重拉 + 按 id 稳定排序（cursor↔规则映射跨帧一致，
+// Shell 同法）；行内容身份比对，变才 listbox_set（选择按规则 id 恢复）。实时统计
+// （连接数/上下行字节）来自规则原始 dict（fwd_rule_get），-R 请求态（pending/failed）随行标注。
+// 添加/编辑 = 页内表单态：类型 radio（L/R/D，编辑时锁定原类型 = Shell「编辑目标地址（重建）」
+// 语义）+ 本地/远端 bind:port 输入 + 目标 host:port 输入（-D 无目标，禁用）；spec 拼装后交
+// fwd_add_rule / fwd_edit_rule（解析/端口校验/上限 64 全在快照，失败 nf → 表单错误行提示）。
+// 删除 = 页内 confirm 态。双击/回车 = 停用启用切换（fwd_toggle_rule）。r/F5 刷新、a 添加、
+// e 编辑、d 删除 = Shell 键位的 on_reserve_key 等价（真按钮同在，automation 走按钮）。
+
+use gui
+use gui_bus
+use fwd
+use ssh_conn as conn
+
+var int PAGE = 0
+var int BUILT = 0
+var int LIST = 0
+var int HDR = 0
+var int BTN_ADD = 0
+var int BTN_EDIT = 0
+var int BTN_TOGGLE = 0
+var int BTN_DEL = 0
+var int PANEL = 0               // 三态互换容器（MSGF/CONFIRMF/FORMF）
+var int MSGF = 0
+var int CONFIRMF = 0
+var int FORMF = 0
+var int MSG = 0
+var int CONFIRM_LBL = 0
+var int BTN_DEL_YES = 0
+var int BTN_DEL_NO = 0
+var int RT_L = 0
+var int RT_R = 0
+var int RT_D = 0
+var int E_LOCAL = 0
+var int E_TARGET = 0
+var int BTN_FORM_OK = 0
+var int BTN_FORM_CANCEL = 0
+var int FORM_ERR = 0
+var string VIEW = `browse`      // browse | confirm | form
+var string FORM_MODE = `add`    // add | edit
+var int FORM_ID = -1            // edit 态的原规则 id
+var int SEL_ID = -1             // 所选规则 id
+var int DEL_ID = -1             // confirm 态待删除规则 id
+var list LAST_ROWS = list_new()
+var string LAST_HDR = `\x00`
+var dict __VP_NF_SRC = dict_new()
+
+// ==================== 纯函数（行格式/排序，离线可测）====================
+
+// vp_sort_rules：按 id 升序插入排序（稳定，规则 ≤64）——保证行↔规则映射跨帧一致
+function vp_sort_rules(rules) :
+{
+    var list out = list_new()
+    var int i = 0
+    while (i < list_size(rules)) {
+        var dict fr = list_get(rules, i)
+        var int j = list_size(out)
+        var int placed = 0
+        while (placed == 0) {
+            if (j <= 0) {
+                placed = 1
+            } else {
+                var dict prev = list_get(out, j - 1)
+                if (to_int(dict_get(fr, `id`)) < to_int(dict_get(prev, `id`))) {
+                    j = j - 1
+                } else {
+                    placed = 1
+                }
+            }
+        }
+        list_insert(out, j, fr)
+        i = i + 1
+    }
+    return out
+}
+
+function vp_rules() :
+{
+    return vp_sort_rules(fwd.fwd_rules_snapshot())
+}
+
+// vp_rule_line：一条规则 → listbox 行。fr = fwd_format_rule 输出；raw = 原始规则 dict
+//   （上下行分量 + -R greq_state 用；raw 可为 notfound——竞态下退化为 fr 合计流量）。
+function vp_rule_line(fr, raw) :
+{
+    var string s = `#` + to_string(dict_get(fr, `id`))
+    s = s + `  ` + to_string(dict_get(fr, `type`))
+    s = s + `  ` + to_string(dict_get(fr, `local`)) + ` → ` + to_string(dict_get(fr, `target`))
+    s = s + `  ·  ` + to_string(dict_get(fr, `conns`)) + ` 连接`
+    if (type_of(raw) != `notfound`) {
+        s = s + `  ·  ` + fwd.fwd_format_traffic(to_int(dict_get(raw, `bytes_up`))) + `↑ `
+        s = s + fwd.fwd_format_traffic(to_int(dict_get(raw, `bytes_down`))) + `↓`
+        if (to_string(dict_get(fr, `type`)) == `-R`) {
+            var string gs = to_string(dict_get(raw, `greq_state`))
+            if (gs == `pending`) {
+                s = s + `（请求中…）`
+            }
+            if (gs == `failed`) {
+                s = s + `（服务端拒绝）`
+            }
+        }
+    } else {
+        s = s + `  ·  ` + to_string(dict_get(fr, `traffic`))
+    }
+    if (to_int(dict_get(fr, `enabled`)) == 1) {
+        s = s + `  ·  启用`
+    } else {
+        s = s + `  ·  停用`
+    }
+    return s
+}
+
+function vp_rows_eq(list a, list b) :
+{
+    if (list_size(a) != list_size(b)) {
+        return 0
+    }
+    var int i = 0
+    while (i < list_size(a)) {
+        if (to_string(list_get(a, i)) != to_string(list_get(b, i))) {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// ==================== 装配（统一协议）====================
+
+function vp_build(page_frame) :
+{
+    PAGE = page_frame
+    if (BUILT == 1) {
+        return PAGE
+    }
+    // 工具条
+    var int bar = gui.frame(PAGE)
+    gui.pack(bar, side: `top`, fill: `x`, padx: 8, pady: 6)
+    BTN_ADD = gui.button(bar, `添加规则…`, command: `vp_open_add`)
+    gui.describe(BTN_ADD, name: `ports add`, hint: `页内表单：类型 L/R/D + 本地端口 + 目标 host:port`)
+    gui.pack(BTN_ADD, side: `left`)
+    BTN_EDIT = gui.button(bar, `编辑`, command: `vp_open_edit`)
+    gui.describe(BTN_EDIT, name: `ports edit`, hint: `编辑所选规则地址（类型不变，删重建 = Shell 语义）`)
+    gui.pack(BTN_EDIT, side: `left`, padx: 8)
+    BTN_TOGGLE = gui.button(bar, `停用/启用`, command: `vp_toggle`)
+    gui.describe(BTN_TOGGLE, name: `ports toggle`, hint: `切换所选规则（停用 = 停 accept，活动连接继续排空）`)
+    gui.pack(BTN_TOGGLE, side: `left`)
+    BTN_DEL = gui.button(bar, `删除`, command: `vp_open_delete`)
+    gui.describe(BTN_DEL, name: `ports delete`, hint: `删除所选规则（页内确认；关监听 / cancel -R）`)
+    gui.pack(BTN_DEL, side: `left`, padx: 8)
+    HDR = gui.label(bar, `转发规则（0/64）`)
+    gui.describe(HDR, name: `ports header`)
+    gui.pack(HDR, side: `right`)
+    // 三态面板
+    PANEL = gui.frame(PAGE)
+    gui.pack(PANEL, side: `top`, fill: `x`, padx: 8)
+    MSGF = gui.frame(PANEL)
+    MSG = gui.label(MSGF, `规则来源：CLI -L/-R/-D 连接后自动注入 + 本页增删改`)
+    gui.describe(MSG, name: `ports msg`)
+    gui.pack(MSG, side: `left`, pady: 2)
+    CONFIRMF = gui.frame(PANEL)
+    CONFIRM_LBL = gui.label(CONFIRMF, ``)
+    gui.describe(CONFIRM_LBL, name: `ports del text`)
+    gui.pack(CONFIRM_LBL, side: `left`, pady: 2)
+    BTN_DEL_YES = gui.button(CONFIRMF, `确认删除`, command: `vp_del_yes`)
+    gui.describe(BTN_DEL_YES, name: `ports del confirm`)
+    gui.pack(BTN_DEL_YES, side: `left`, padx: 8)
+    BTN_DEL_NO = gui.button(CONFIRMF, `取消`, command: `vp_del_no`)
+    gui.describe(BTN_DEL_NO, name: `ports del cancel`)
+    gui.pack(BTN_DEL_NO, side: `left`)
+    // 表单（页内 input 态——docs/03 §4：类型单选 · 本地端口 · 目标 host:port）
+    FORMF = gui.frame(PANEL)
+    var int frow1 = gui.frame(FORMF)
+    gui.pack(frow1, side: `top`, fill: `x`, pady: 2)
+    gui.pack(gui.label(frow1, `类型：`), side: `left`)
+    RT_L = gui.radio(frow1, `-L 本地转发`, `vpkind`, value: `L`, checked: true, command: `vp_on_kind`)
+    gui.describe(RT_L, name: `ports form kind L`)
+    gui.pack(RT_L, side: `left`, padx: 4)
+    RT_R = gui.radio(frow1, `-R 远程转发`, `vpkind`, value: `R`, command: `vp_on_kind`)
+    gui.describe(RT_R, name: `ports form kind R`)
+    gui.pack(RT_R, side: `left`, padx: 4)
+    RT_D = gui.radio(frow1, `-D SOCKS5`, `vpkind`, value: `D`, command: `vp_on_kind`)
+    gui.describe(RT_D, name: `ports form kind D`)
+    gui.pack(RT_D, side: `left`, padx: 4)
+    var int frow2 = gui.frame(FORMF)
+    gui.pack(frow2, side: `top`, fill: `x`, pady: 2)
+    gui.pack(gui.label(frow2, `本地/远端：`), side: `left`)
+    E_LOCAL = gui.entry(frow2, text: ``, width: 24, placeholder: `8080 或 127.0.0.1:8080`, command: `vp_form_ok`)
+    gui.describe(E_LOCAL, name: `ports form local`, hint: `[bind:]port；-R 为远端监听端口（0=服务端分配）`)
+    gui.pack(E_LOCAL, side: `left`, padx: 4)
+    gui.pack(gui.label(frow2, `目标：`), side: `left`)
+    E_TARGET = gui.entry(frow2, text: ``, width: 24, placeholder: `localhost:80`, command: `vp_form_ok`)
+    gui.describe(E_TARGET, name: `ports form target`, hint: `host:port（-D 无目标）`)
+    gui.pack(E_TARGET, side: `left`, padx: 4)
+    var int frow3 = gui.frame(FORMF)
+    gui.pack(frow3, side: `top`, fill: `x`, pady: 2)
+    BTN_FORM_OK = gui.button(frow3, `确定`, command: `vp_form_ok`)
+    gui.describe(BTN_FORM_OK, name: `ports form ok`)
+    gui.pack(BTN_FORM_OK, side: `left`)
+    BTN_FORM_CANCEL = gui.button(frow3, `取消`, command: `vp_form_cancel`)
+    gui.describe(BTN_FORM_CANCEL, name: `ports form cancel`)
+    gui.pack(BTN_FORM_CANCEL, side: `left`, padx: 8)
+    FORM_ERR = gui.label(frow3, ``)
+    gui.describe(FORM_ERR, name: `ports form error`)
+    gui.pack(FORM_ERR, side: `left`)
+    // 主体：规则列表
+    LIST = gui.listbox(PAGE, items: list_new(), height: 18, width: 90, selectmode: `single`, on_submit: `vp_on_submit`)
+    gui.describe(LIST, name: `ports list`, hint: `转发规则（#id 类型 本地→目标 连接数 上↑/下↓流量 启停态）；双击=停用/启用`)
+    gui.on(LIST, `change`, `vp_on_list_change`)
+    gui.pack(LIST, side: `top`, fill: `both`, expand: true, padx: 8, pady: 4)
+    BUILT = 1
+    vp_show_panel(`browse`)
+    vp_refresh()
+    return PAGE
+}
+
+// 测试/装配用句柄
+function vp_h_list() :
+{
+    return LIST
+}
+
+function vp_h_add() :
+{
+    return BTN_ADD
+}
+
+function vp_h_edit() :
+{
+    return BTN_EDIT
+}
+
+function vp_h_toggle() :
+{
+    return BTN_TOGGLE
+}
+
+function vp_h_del() :
+{
+    return BTN_DEL
+}
+
+function vp_h_msg() :
+{
+    return MSG
+}
+
+function vp_h_confirm_lbl() :
+{
+    return CONFIRM_LBL
+}
+
+function vp_h_del_yes() :
+{
+    return BTN_DEL_YES
+}
+
+function vp_h_local() :
+{
+    return E_LOCAL
+}
+
+function vp_h_target() :
+{
+    return E_TARGET
+}
+
+function vp_h_ok() :
+{
+    return BTN_FORM_OK
+}
+
+function vp_h_radio_l() :
+{
+    return RT_L
+}
+
+function vp_h_radio_r() :
+{
+    return RT_R
+}
+
+function vp_h_radio_d() :
+{
+    return RT_D
+}
+
+function vp_h_hdr() :
+{
+    return HDR
+}
+
+function vp_h_form_err() :
+{
+    return FORM_ERR
+}
+
+function vp_sel_id() :
+{
+    return SEL_ID
+}
+
+// ==================== 三态面板 ====================
+
+function vp_show_panel(string which) :
+{
+    gui.forget(MSGF)
+    gui.forget(CONFIRMF)
+    gui.forget(FORMF)
+    VIEW = which
+    if (which == `confirm`) {
+        gui.pack(CONFIRMF, side: `left`, fill: `x`)
+        return 1
+    }
+    if (which == `form`) {
+        gui.pack(FORMF, side: `left`, fill: `x`)
+        return 1
+    }
+    gui.pack(MSGF, side: `left`, fill: `x`)
+    return 1
+}
+
+function vp_msg(string s) :
+{
+    gui.set_text(MSG, s)
+    vp_show_panel(`browse`)
+    return 1
+}
+
+function vp_form_err(string s) :
+{
+    gui.set_text(FORM_ERR, s)
+    return 1
+}
+
+// ==================== 刷新（bus render tick 40ms，仅本页活动时）====================
+
+function vp_refresh() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    var list rules = vp_rules()
+    var list rows = list_new()
+    var int i = 0
+    while (i < list_size(rules)) {
+        var dict fr = list_get(rules, i)
+        list_push(rows, vp_rule_line(fr, fwd.fwd_rule_get(dict_get(fr, `id`))))
+        i = i + 1
+    }
+    if (vp_rows_eq(rows, LAST_ROWS) == 0) {
+        gui.listbox_set(LIST, rows)
+        LAST_ROWS = rows
+        var int selrow = -1
+        var int j = 0
+        while (j < list_size(rules)) {
+            if (to_int(dict_get(list_get(rules, j), `id`)) == SEL_ID) {
+                selrow = j
+            }
+            j = j + 1
+        }
+        if (selrow < 0 and list_size(rules) > 0) {
+            selrow = 0
+            SEL_ID = to_int(dict_get(list_get(rules, 0), `id`))
+        }
+        if (selrow < 0) {
+            SEL_ID = -1
+        } else {
+            gui.listbox_select(LIST, selrow, true)
+        }
+    }
+    // 计数标签（连接态标注——Shell 同口径）
+    var string hdr = `转发规则（` + to_string(list_size(rules)) + `/64）`
+    if (conn.conn_is_connected() != 1) {
+        hdr = hdr + `  [未连接]`
+    }
+    if (hdr != LAST_HDR) {
+        gui.set_text(HDR, hdr)
+        LAST_HDR = hdr
+    }
+    return 1
+}
+
+// ==================== 协议：显隐 / 键 ====================
+
+function vp_on_show() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    gui.focus(LIST)
+    gui_bus.bus_set_hint(`双击=停用/启用 · 添加/编辑/删除=工具条 · r/F5 刷新`)
+    vp_refresh()
+    return 1
+}
+
+function vp_on_hide() :
+{
+    gui_bus.bus_focus_anchor()
+    return 1
+}
+
+function vp_on_reserve_key(key, mods) :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    var string k = str_lower(to_string(key))
+    var int m = to_int(mods)
+    var int plain = 0
+    if (bit_and(m, 64) == 0 and bit_and(m, 256) == 0 and bit_and(m, 1) == 0) {
+        plain = 1
+    }
+    if (k == `f5` or (k == `r` and plain == 1)) {
+        LAST_ROWS = list_new()
+        vp_refresh()
+        vp_msg(`已刷新`)
+        return 1
+    }
+    if (VIEW == `form`) {
+        if (k == `escape`) {
+            vp_form_cancel(null)
+            return 1
+        }
+        return 0
+    }
+    if (VIEW == `confirm`) {
+        if (k == `y`) {
+            vp_del_yes(null)
+            return 1
+        }
+        if (k == `n` or k == `escape`) {
+            vp_del_no(null)
+            return 1
+        }
+        return 0
+    }
+    // browse 态：Shell ports tab 键位等价（a/e/d/⏎——真按钮同在）
+    if (k == `a` and plain == 1) {
+        vp_open_add(null)
+        return 1
+    }
+    if (k == `e` and plain == 1) {
+        vp_open_edit(null)
+        return 1
+    }
+    if (k == `d` and plain == 1) {
+        vp_open_delete(null)
+        return 1
+    }
+    return 0
+}
+
+// ==================== 列表事件 ====================
+
+function vp_on_list_change(ev) :
+{
+    vp_select_row(to_int(dict_get(ev, `arg`)))
+    return 1
+}
+
+// 双击/回车 = 停用启用切换（Shell ⏎ 语义）
+function vp_on_submit(ev) :
+{
+    vp_select_row(to_int(dict_get(ev, `arg`)))
+    vp_do_toggle()
+    return 1
+}
+
+function vp_select_row(int rowno) :
+{
+    var list rules = vp_rules()
+    if (rowno < 0 or rowno >= list_size(rules)) {
+        return 0
+    }
+    SEL_ID = to_int(dict_get(list_get(rules, rowno), `id`))
+    return 1
+}
+
+// vp_selected_rule：所选规则（格式化 dict）| notfound
+function vp_selected_rule() :
+{
+    if (SEL_ID < 0) {
+        return dict_get(__VP_NF_SRC, `__vp_missing__`)
+    }
+    var list rules = vp_rules()
+    var int i = 0
+    while (i < list_size(rules)) {
+        if (to_int(dict_get(list_get(rules, i), `id`)) == SEL_ID) {
+            return list_get(rules, i)
+        }
+        i = i + 1
+    }
+    return dict_get(__VP_NF_SRC, `__vp_missing__`)
+}
+
+// ==================== 动作：表单（添加/编辑）====================
+
+function vp_open_add(ev) :
+{
+    FORM_MODE = `add`
+    FORM_ID = -1
+    gui.config(RT_L, `enabled`, true)
+    gui.config(RT_R, `enabled`, true)
+    gui.config(RT_D, `enabled`, true)
+    gui.set_value(RT_L, `L`)
+    gui.set_text(E_LOCAL, ``)
+    gui.set_text(E_TARGET, ``)
+    gui.config(E_TARGET, `enabled`, true)
+    vp_form_err(``)
+    vp_show_panel(`form`)
+    gui.focus(E_LOCAL)
+    return 1
+}
+
+function vp_open_edit(ev) :
+{
+    var any fr = vp_selected_rule()
+    if (type_of(fr) == `notfound`) {
+        vp_msg(`无规则可编辑（先在列表选择）`)
+        return 0
+    }
+    var any raw = fwd.fwd_rule_get(dict_get(fr, `id`))
+    if (type_of(raw) == `notfound`) {
+        vp_msg(`规则已不存在`)
+        return 0
+    }
+    FORM_MODE = `edit`
+    FORM_ID = to_int(dict_get(fr, `id`))
+    var string kind = to_string(dict_get(raw, `kind`))
+    // 编辑锁定原类型（fwd_edit_rule = 同 kind 删重建，Shell 语义）
+    gui.set_value(RT_L, kind)
+    gui.config(RT_L, `enabled`, false)
+    gui.config(RT_R, `enabled`, false)
+    gui.config(RT_D, `enabled`, false)
+    gui.set_text(E_LOCAL, to_string(dict_get(raw, `bind`)) + `:` + to_string(dict_get(raw, `port`)))
+    if (kind == `D`) {
+        gui.set_text(E_TARGET, ``)
+        gui.config(E_TARGET, `enabled`, false)
+    } else {
+        gui.set_text(E_TARGET, to_string(dict_get(raw, `host`)) + `:` + to_string(dict_get(raw, `hostport`)))
+        gui.config(E_TARGET, `enabled`, true)
+    }
+    vp_form_err(``)
+    vp_show_panel(`form`)
+    gui.focus(E_LOCAL)
+    return 1
+}
+
+function vp_on_kind(ev) :
+{
+    // 类型切换：-D 无目标
+    var string kind = to_string(gui.get_value(RT_L))
+    if (kind == `D`) {
+        gui.config(E_TARGET, `enabled`, false)
+    } else {
+        gui.config(E_TARGET, `enabled`, true)
+    }
+    return 1
+}
+
+function vp_form_ok(ev) :
+{
+    var string kind = to_string(gui.get_value(RT_L))
+    if (FORM_MODE == `edit`) {
+        var any raw0 = fwd.fwd_rule_get(FORM_ID)
+        if (type_of(raw0) != `notfound`) {
+            kind = to_string(dict_get(raw0, `kind`))
+        }
+    }
+    var string local = str_trim(gui.text(E_LOCAL))
+    var string target = str_trim(gui.text(E_TARGET))
+    if (local == ``) {
+        vp_form_err(`请填写端口或 bind:port（如 8080 / 127.0.0.1:8080）`)
+        return 0
+    }
+    if (kind != `D` and target == ``) {
+        vp_form_err(`请填写目标 host:port（如 localhost:80）`)
+        return 0
+    }
+    var string spec = local
+    if (kind != `D`) {
+        spec = local + `:` + target
+    }
+    if (FORM_MODE == `edit`) {
+        var any nr = fwd.fwd_edit_rule(FORM_ID, spec)
+        if (type_of(nr) == `notfound`) {
+            vp_form_err(`编辑失败：` + spec + `（格式/端口占用）`)
+            return 0
+        }
+        SEL_ID = to_int(nr)
+        LAST_ROWS = list_new()
+        vp_msg(`已重建规则 -` + kind + ` ` + spec)
+        vp_refresh()
+        return 1
+    }
+    var any rid = fwd.fwd_add_rule(kind, spec)
+    if (type_of(rid) == `notfound`) {
+        vp_form_err(`添加失败：` + spec + `（格式/端口占用/上限 64）`)
+        return 0
+    }
+    SEL_ID = to_int(rid)
+    LAST_ROWS = list_new()
+    vp_msg(`已添加 -` + kind + ` ` + spec)
+    vp_refresh()
+    return 1
+}
+
+function vp_form_cancel(ev) :
+{
+    vp_msg(`已取消`)
+    return 1
+}
+
+// ==================== 动作：停用启用 / 删除 ====================
+
+function vp_toggle(ev) :
+{
+    return vp_do_toggle()
+}
+
+function vp_do_toggle() :
+{
+    var any fr = vp_selected_rule()
+    if (type_of(fr) == `notfound`) {
+        vp_msg(`无规则可切换（先在列表选择）`)
+        return 0
+    }
+    var any r = fwd.fwd_toggle_rule(dict_get(fr, `id`))
+    if (type_of(r) == `notfound`) {
+        vp_msg(`切换失败`)
+        return 0
+    }
+    LAST_ROWS = list_new()
+    if (to_int(r) == 1) {
+        vp_msg(`已启用 ` + to_string(dict_get(fr, `type`)) + ` ` + to_string(dict_get(fr, `local`)))
+    } else {
+        vp_msg(`已停用 ` + to_string(dict_get(fr, `type`)) + ` ` + to_string(dict_get(fr, `local`)) + `（活动连接继续排空）`)
+    }
+    vp_refresh()
+    return 1
+}
+
+function vp_open_delete(ev) :
+{
+    var any fr = vp_selected_rule()
+    if (type_of(fr) == `notfound`) {
+        vp_msg(`无规则可删除（先在列表选择）`)
+        return 0
+    }
+    DEL_ID = to_int(dict_get(fr, `id`))
+    gui.set_text(CONFIRM_LBL, `删除规则 ` + to_string(dict_get(fr, `type`)) + ` ` + to_string(dict_get(fr, `local`)) + ` → ` + to_string(dict_get(fr, `target`)) + `？`)
+    vp_show_panel(`confirm`)
+    return 1
+}
+
+function vp_del_yes(ev) :
+{
+    var int id = DEL_ID
+    DEL_ID = -1
+    vp_show_panel(`browse`)
+    if (id < 0) {
+        return 0
+    }
+    var any r = fwd.fwd_del_rule(id)
+    if (type_of(r) == `notfound`) {
+        gui.set_text(MSG, `删除失败`)
+        return 0
+    }
+    if (SEL_ID == id) {
+        SEL_ID = -1
+    }
+    LAST_ROWS = list_new()
+    gui.set_text(MSG, `已删除规则 #` + to_string(id))
+    vp_refresh()
+    return 1
+}
+
+function vp_del_no(ev) :
+{
+    DEL_ID = -1
+    vp_msg(`已取消`)
+    return 1
+}

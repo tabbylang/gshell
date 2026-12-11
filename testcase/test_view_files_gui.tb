@@ -1,0 +1,277 @@
+// test_view_files_gui.tb — view_files 离线 GUI 测试（G3；offscreen + sftp mock + 对话框注入）
+// 运行（gshell 根目录）：
+//   TABBY_PATH=<gshell根> SDL_VIDEO_DRIVER=offscreen vm testcase/test_view_files_gui.tb
+//
+// 覆盖（全程离线：无 sshd、无真对话框）：
+//   1) vf_build 控件树（describe 命名齐全，tree 可寻）
+//   2) vf_test_seed → 列表渲染/排序行文本
+//   3) act 多选（select + primary）→ vf_targets
+//   4) 下载全流程：act 点[下载] → gui_bus 对话框注入（N5 注入模式）→ sftp mock 捕获 STAT
+//      → 传输队列行渲染（tasks 注册表）
+//   5) 队列选中 → act[取消传输] → 任务 cancelled → 行更新
+//   6) 删除页内确认态：act[删除] → confirm 帧可见 → act[确认] → mock 捕获 REMOVE → reload
+//   7) 新建目录页内输入态：act[新建目录] → input 帧 → set_text → act[确定] → mock 捕获 MKDIR
+//   8) Esc 退出页内态（on_reserve_key）
+//   9) gui_bus file_dialog 串行队列：两请求依次派发（第二笔无注入应答 → cancel）
+// 真机 100MB/哈希/进度速度 = main.tb `e2efiles`（live）。
+
+use gui
+use gui_bus
+use view_files as vf
+use tasks
+use sftp as s
+
+var int __pass = 0
+var int __fail = 0
+
+function check(name, cond) :
+{
+    if (cond) {
+        __pass = __pass + 1
+        print(`  ok    ` + name)
+    } else {
+        __fail = __fail + 1
+        print(`  FAIL  ` + name)
+    }
+}
+
+function mk_ent(name, isdir, size) :
+{
+    var dict e = dict_new()
+    dict_set(e, `name`, name)
+    dict_set(e, `is_dir`, isdir)
+    dict_set(e, `size`, size)
+    dict_set(e, `date`, `Aug 27 09:58`)
+    var string pm = `-rw-r--r--`
+    if (isdir == 1) {
+        pm = `drwxr-xr-x`
+    }
+    dict_set(e, `perms`, pm)
+    return e
+}
+
+// bus 队列串行测试的回调（入口模块函数名，gui_bus invoke 跨模块解析——G0 尖峰③）
+var int CB1_N = 0
+var int CB2_N = 0
+var string CB1_ST = ``
+var string CB2_ST = ``
+
+function tfd_cb1(ev) :
+{
+    CB1_N = CB1_N + 1
+    CB1_ST = to_string(dict_get(ev, `status`))
+    return 1
+}
+
+function tfd_cb2(ev) :
+{
+    CB2_N = CB2_N + 1
+    CB2_ST = to_string(dict_get(ev, `status`))
+    return 1
+}
+
+// 递归收集自动化树里的 name 字段（describe 命名普查；进程内无 gui.find，用 tree 遍历）
+function collect_names(node, out) :
+{
+    if (type_of(node) != `dict`) {
+        return 0
+    }
+    var any nm = dict_get(node, `name`)
+    if (type_of(nm) == `string`) {
+        set_add(out, nm)
+    }
+    var any ch2 = dict_get(node, `children`)
+    if (type_of(ch2) == `list`) {
+        for each (c in ch2) {
+            collect_names(c, out)
+        }
+    }
+    return 1
+}
+
+// ==================== 装配（offscreen）====================
+
+var int W = gui.window(`gshell-g3-offline`, 960, 640)
+gui_bus.bus_set_window(W)
+var int FR = gui.frame(W)
+gui.pack(FR, fill: `both`, expand: true)
+vf.vf_build(FR)
+gui_bus.bus_register_view(`view_files`, `vf_build`, `vf_refresh`, `vf_on_show`, `vf_on_hide`, `vf_on_reserve_key`)
+
+tasks.tasks_init()
+s.sftp_mock_enable()
+vf.vf_test_force_backend(`sftp`)
+vf.vf_test_set_net(1)
+gui_bus.bus_fd_inject_mode(1)
+
+print(`== 控件树 ==`)
+check(`列表句柄在册`, vf.vf_h_list() != 0)
+check(`队列句柄在册`, vf.vf_h_queue() != 0)
+var any node = gui.tree(W, -1)
+check(`tree 出节点`, type_of(node) == `dict`)
+// describe 命名普查（docs/02 §8 纪律①：自动化按名字找）
+var set names = set_new()
+collect_names(node, names)
+var list want = list_new()
+list_push(want, `files-path`)
+list_push(want, `files-up`)
+list_push(want, `files-refresh`)
+list_push(want, `files-list`)
+list_push(want, `files-download`)
+list_push(want, `files-upload`)
+list_push(want, `files-mkdir`)
+list_push(want, `files-rename`)
+list_push(want, `files-delete`)
+list_push(want, `files-queue`)
+list_push(want, `files-cancel`)
+list_push(want, `files-pause`)
+list_push(want, `files-verify`)
+list_push(want, `files-msg`)
+var int named_ok = 1
+for each (nm in want) {
+    if (set_contains(names, to_string(nm)) != true) {
+        named_ok = 0
+        print(`    缺 describe 名: ` + to_string(nm))
+    }
+}
+check(`describe 命名齐全（14 件）`, named_ok == 1)
+
+print(`== 列表渲染（seed）==`)
+var list ents = list_new()
+list_push(ents, mk_ent(`b.txt`, 0, 5678))
+list_push(ents, mk_ent(`docs`, 1, 4096))
+list_push(ents, mk_ent(`..`, 1, 4096))
+list_push(ents, mk_ent(`a.txt`, 0, 1234))
+vf.vf_test_seed(`/home/test`, ents)
+gui.update(50)
+check(`行数 4`, gui.listbox_count(vf.vf_h_list()) == 4)
+check(`行0 = ..`, str_find(to_string(gui.listbox_get(vf.vf_h_list(), 0)), `../`) == 0)
+check(`行1 = docs/`, str_find(to_string(gui.listbox_get(vf.vf_h_list(), 1)), `docs/`) == 0)
+check(`行2 = a.txt + 大小`, str_find(to_string(gui.listbox_get(vf.vf_h_list(), 2)), `a.txt`) == 0 and str_find(to_string(gui.listbox_get(vf.vf_h_list(), 2)), `1.2 KB`) > 0)
+check(`路径栏 = cwd`, gui.text(vf.vf_h_path()) == `/home/test`)
+
+print(`== act 多选 ==`)
+gui.act(vf.vf_h_list(), `select`, 2)
+gui.update(50)
+gui.act(vf.vf_h_list(), `select`, 3, `primary`)
+gui.update(50)
+var list sel = gui.listbox_selection(vf.vf_h_list())
+check(`选中 {2,3}`, list_size(sel) == 2 and to_int(list_get(sel, 0)) == 2 and to_int(list_get(sel, 1)) == 3)
+check(`vf_targets = 2 项`, list_size(vf.vf_targets()) == 2)
+check(`targets 排除 ..`, to_string(dict_get(list_get(vf.vf_targets(), 0), `name`)) == `a.txt`)
+
+print(`== 下载：按钮 → 对话框注入 → sftp mock ==`)
+var string dldir = dir_current() + `/testcase/g3_mock_dl`
+dir_create(`testcase/g3_mock_dl`)
+var dict resp = dict_new()
+dict_set(resp, `status`, `ok`)
+var list rpaths = list_new()
+list_push(rpaths, dldir)
+dict_set(resp, `paths`, rpaths)
+gui_bus.bus_fd_inject(resp)
+gui.act(vf.vf_h_download(), `click`)
+gui.update(50)
+gui.update(50)
+gui.update(50)
+check(`msg = 已启动 2 个下载`, str_find(vf.vf_msg_get(), `已启动 2 个下载`) >= 0)
+var list snap = tasks.tasks_snapshot()
+var int ntask = 0
+var int tid_first = -1
+for each (tk in snap) {
+    if (to_string(dict_get(tk, `type`)) == `download`) {
+        ntask = ntask + 1
+        if (tid_first < 0) {
+            tid_first = to_int(dict_get(tk, `id`))
+        }
+    }
+}
+check(`tasks 注册 2 个 download`, ntask == 2)
+var any tk1 = tasks.tasks_get(tid_first)
+check(`任务 title = 本地路径`, str_find(to_string(dict_get(tk1, `title`)), `a.txt`) > 0)
+check(`任务态 active/queued`, to_string(dict_get(tk1, `state`)) == `active` || to_string(dict_get(tk1, `state`)) == `queued`)
+var list cap = s.sftp_mock_take()
+check(`mock 捕获 STAT 请求 ×2`, list_size(cap) >= 2)
+check(`首个请求 = STAT(17)`, stream_get(list_get(cap, 0), 0) == 17)
+vf.vf_refresh()
+check(`队列 2 行`, gui.listbox_count(vf.vf_h_queue()) == 2)
+check(`队列行0 含 a.txt ↓`, str_find(to_string(gui.listbox_get(vf.vf_h_queue(), 0)), `↓`) > 0 and str_find(to_string(gui.listbox_get(vf.vf_h_queue(), 0)), `a.txt`) > 0)
+
+print(`== 取消传输 ==`)
+gui.act(vf.vf_h_queue(), `select`, 0)
+gui.update(50)
+gui.act(vf.vf_h_cancel(), `click`)
+gui.update(50)
+vf.vf_refresh()
+check(`任务 #` + to_string(tid_first) + ` cancelled`, to_string(dict_get(tasks.tasks_get(tid_first), `state`)) == `cancelled`)
+check(`队列行0 = 已取消`, str_find(to_string(gui.listbox_get(vf.vf_h_queue(), 0)), `已取消`) > 0)
+check(`msg = 已取消传输`, str_find(vf.vf_msg_get(), `已取消传输`) >= 0)
+
+print(`== 删除：页内确认态 ==`)
+s.sftp_mock_take()
+gui.act(vf.vf_h_list(), `select`, 2)
+gui.update(50)
+gui.act(vf.vf_h_delete(), `click`)
+gui.update(50)
+check(`state = confirm`, vf.vf_state_get() == `confirm`)
+check(`confirm 帧可见`, to_bool(gui.get(vf.vf_h_confirm(), `visible`)) == true)
+check(`input 帧不可见`, to_bool(gui.get(vf.vf_h_input(), `visible`)) == false)
+gui.act(vf.vf_h_confirm_yes(), `click`)
+gui.update(50)
+check(`state 回 browse`, vf.vf_state_get() == `browse`)
+check(`confirm 帧已隐藏`, to_bool(gui.get(vf.vf_h_confirm(), `visible`)) == false)
+var list cap2 = s.sftp_mock_take()
+check(`mock 捕获 REMOVE(13)`, list_size(cap2) >= 1 and stream_get(list_get(cap2, 0), 0) == 13)
+check(`删除后尝试 reload（REALPATH 16）`, list_size(cap2) >= 2 and stream_get(list_get(cap2, 1), 0) == 16)
+
+print(`== 新建目录：页内输入态 ==`)
+s.sftp_mock_take()
+gui.act(vf.vf_h_mkdir(), `click`)
+gui.update(50)
+check(`state = input`, vf.vf_state_get() == `input`)
+check(`input 帧可见`, to_bool(gui.get(vf.vf_h_input(), `visible`)) == true)
+gui.act(vf.vf_h_input_entry(), `set_text`, `newdir`)
+gui.update(50)
+check(`entry 文本注入`, gui.text(vf.vf_h_input_entry()) == `newdir`)
+gui.act(vf.vf_h_input_ok(), `click`)
+gui.update(50)
+check(`state 回 browse`, vf.vf_state_get() == `browse`)
+var list cap3 = s.sftp_mock_take()
+check(`mock 捕获 MKDIR(14)`, list_size(cap3) >= 1 and stream_get(list_get(cap3, 0), 0) == 14)
+check(`失败 msg（mock 无响应）`, str_find(vf.vf_msg_get(), `新建目录失败`) >= 0)
+
+print(`== Esc 退出页内态（on_reserve_key）==`)
+gui.act(vf.vf_h_mkdir(), `click`)
+gui.update(50)
+check(`再入 input 态`, vf.vf_state_get() == `input`)
+check(`Esc 消费 = 1`, vf.vf_on_reserve_key(`Escape`, 0) == 1)
+check(`state 回 browse`, vf.vf_state_get() == `browse`)
+check(`F5 消费 = 1（browse 态）`, vf.vf_on_reserve_key(`F5`, 0) == 1)
+
+print(`== gui_bus file_dialog 串行队列 ==`)
+var dict resp2 = dict_new()
+dict_set(resp2, `status`, `ok`)
+var list rp2 = list_new()
+list_push(rp2, `/x/y`)
+dict_set(resp2, `paths`, rp2)
+gui_bus.bus_fd_inject(resp2)
+gui_bus.bus_file_dialog(`tfd_cb1`, `open`, true, null)
+gui_bus.bus_file_dialog(`tfd_cb2`, `open`, true, null)
+check(`两请求在途/排队 → busy`, gui_bus.bus_fd_busy() == 1)
+gui.update(30)
+gui.update(30)
+gui.update(30)
+gui.update(30)
+check(`cb1 收到 ok`, CB1_N == 1 and CB1_ST == `ok`)
+check(`cb2 收到 cancel（注入应答已被第一笔消费）`, CB2_N == 1 and CB2_ST == `cancel`)
+check(`队列排空 → 非 busy`, gui_bus.bus_fd_busy() == 0)
+
+// 存档截图（参考，不比对）
+dir_create(`spikes/out`)
+file_write_stream(`spikes/out/g3_offline_gui.png`, gui.snapshot(W))
+
+print(``)
+print(`PASS ` + to_string(__pass) + ` FAIL ` + to_string(__fail))
+if (__fail > 0) {
+    print(`VIEW_FILES GUI FAILURES`)
+}
+gui.quit()

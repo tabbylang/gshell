@@ -1,0 +1,1781 @@
+// view_files.tb — Files 页（docs/03 §2；G3）
+//
+// 远端浏览 + 传输（SFTP 主路径，无 SFTP 子系统自动 shfs 兜底——懒连接语义：进页首次才建
+// SFTP 子系统）+ 传输队列（tasks 注册表快照，进度/速度/取消/暂停/sha256 校验）+
+// 页内三态（browse/confirm/input——docs/02 §6 对话框不可嵌套纪律，页内态优先）+
+// 只读预览子窗口（docs/03 §9 注：readonly textarea，非 gui.dialog）。
+//
+// 数据面（docs/02 §3 下行）：同步 op（realpath/readdir/mkdir/rm/rename/head 预览）主线程直调
+// 快照导出函数——阻塞上界 = op 超时，与 Shell 主循环语义一致；连接建立期一律拒绝
+// （bus_connecting 守卫——G2 单读者教训：同步 op 会从 connect worker 偷认证包）。
+// 传输走异步流水线：sftp_start_*/shfs_start_* 只发意图，推进在 bus_tick 的 sftp_poll/shfs_poll，
+// UI 每 render tick 拉 tasks_snapshot 画队列（浏览/传输全程不整文件驻内存——快照保证，
+// 「校验」按钮的整读重算除外，用户触发、有界）。
+// 文件对话框经 gui_bus 串行队列（同一父窗口只一个在途，docs/02 §6）；E2E「对话框注入」=
+// bus 注入模式（file_dialog 结果无库级注入通道，docs/00 §4 N5）。
+// 继承 Shell v1 偏离：下载不递归目录；上传仅文件（多选）。
+// 终态（done/cancelled/error）队列行不显示易变速度列——golden 确定性（docs/04 G3）。
+
+use gui
+use gui_bus
+use tasks
+use sftp as s
+use shfs as hf
+use ssh_conn as conn
+
+const int VF_TIMEOUT = 15000
+const int SFTP_S_IFDIR = 16384
+const int SFTP_S_IFLNK = 40960
+const int SFTP_S_IFMT = 61440
+const int VF_MAX_QUEUE = 50          // 队列最多显示最近 N 条传输任务
+const int VF_PREVIEW_LINES = 200     // 预览取远端 head -n 行数
+const int VF_MSG_CAP = 160           // 消息标签截断
+
+// —— 控件句柄（模块顶层，docs/02 §9）——
+var int PAGE = 0
+var int BUILT = 0
+var int W_PATH = 0
+var int W_BTN_UP = 0
+var int W_BTN_REFRESH = 0
+var int W_LIST = 0
+var int W_BTN_DL = 0
+var int W_BTN_UL = 0
+var int W_BTN_MKDIR = 0
+var int W_BTN_RENAME = 0
+var int W_BTN_DELETE = 0
+var int W_XFER = 0
+var int W_BTN_CANCEL = 0
+var int W_BTN_PAUSE = 0
+var int W_BTN_VERIFY = 0
+var int W_STATE = 0
+var int W_CONFIRM = 0
+var int W_CONFIRM_TXT = 0
+var int W_CONFIRM_YES = 0
+var int W_CONFIRM_NO = 0
+var int W_INPUT = 0
+var int W_INPUT_PROMPT = 0
+var int W_INPUT_ENTRY = 0
+var int W_INPUT_OK = 0
+var int W_INPUT_CANCEL = 0
+var int W_MSG = 0
+var int W_PREVIEW = 0
+var int W_PREVIEW_TEXT = 0
+var int W_PREVIEW_CLOSE = 0
+
+// —— 视图状态 ——
+var string CWD = ``                  // 当前远端目录（规范路径）
+var list ENTRIES = list_new()        // 排序后的条目 dict{name,size,is_dir,perms,date}
+var int LOADED = 0                   // 已加载过目录
+var int AUTOLOAD = 0                 // on_show 置位 → refresh 首拍懒加载（避开 handler 内阻塞）
+var string BACKEND = ``              // ``（未定）/ sftp / shell（懒连接语义：首次进页决定）
+var string MSG = ``
+var string STATE = `browse`          // browse / confirm / input（页内三态，docs/03 §9）
+var string PENDING_ACTION = ``       // confirm 态待执行动作
+var string INPUT_ACTION = ``         // input 态待执行动作
+var string RENAME_FROM = ``
+var dict FD_CTX = dict_new()         // 文件对话框上下文 {action, files, skipped, single}
+var list XFER_IDS = list_new()       // 队列 listbox 行 → task id
+var list LAST_QUEUE = list_new()     // 队列行缓存（变化才重建，选中按 task id 恢复）
+var string LAST_LOCAL_DIR = ``       // 最近一次对话框用到的本地目录（初始路径记忆）
+var int VF_TEST_NET = 0              // 测试钩子：1 = 跳过连接判定（离线 mock GUI 测试用）
+
+// ==================== 纯函数（离线可测）====================
+
+function vf_one_dec(value, unit) :
+{
+    if (unit <= 0) {
+        return `0.0`
+    }
+    var int whole = value / unit
+    var int frac = (value % unit) * 10 / unit
+    return to_string(whole) + `.` + to_string(frac)
+}
+
+// vf_fmt_size：字节数人性化；目录 → `-`，未知（<0）→ `?`
+function vf_fmt_size(n, is_dir) :
+{
+    if (is_dir == 1) {
+        return `-`
+    }
+    if (n < 0) {
+        return `?`
+    }
+    if (n < 1024) {
+        return to_string(n) + ` B`
+    }
+    if (n < 1048576) {
+        return vf_one_dec(n, 1024) + ` KB`
+    }
+    if (n < 1073741824) {
+        return vf_one_dec(n, 1048576) + ` MB`
+    }
+    return vf_one_dec(n, 1073741824) + ` GB`
+}
+
+function vf_perm_char(m, bit, ch) :
+{
+    if (bit_and(m, bit) != 0) {
+        return ch
+    }
+    return `-`
+}
+
+// vf_fmt_perms：mode（含文件类型位）→ `-rw-r--r--` 形式（前缀类型字符）
+function vf_fmt_perms(mode) :
+{
+    var string t = `-`
+    var int fmt = bit_and(mode, SFTP_S_IFMT)
+    if (fmt == SFTP_S_IFDIR) {
+        t = `d`
+    } else {
+        if (fmt == SFTP_S_IFLNK) {
+            t = `l`
+        }
+    }
+    t = t + vf_perm_char(mode, 256, `r`)
+    t = t + vf_perm_char(mode, 128, `w`)
+    t = t + vf_perm_char(mode, 64, `x`)
+    t = t + vf_perm_char(mode, 32, `r`)
+    t = t + vf_perm_char(mode, 16, `w`)
+    t = t + vf_perm_char(mode, 8, `x`)
+    t = t + vf_perm_char(mode, 4, `r`)
+    t = t + vf_perm_char(mode, 2, `w`)
+    t = t + vf_perm_char(mode, 1, `x`)
+    return t
+}
+
+// vf_basename：路径末段（/ 或 \ 分隔）
+function vf_basename(p) :
+{
+    var string t = to_string(p)
+    var int n = str_len(t)
+    var int i = n - 1
+    while (i >= 0) {
+        var string c = str_char_at(t, i)
+        if (c == `/` || c == `\\`) {
+            return str_sub(t, i + 1, n - i - 1)
+        }
+        i = i - 1
+    }
+    return t
+}
+
+// vf_dirname：去掉末段（无分隔符 → 空串）
+function vf_dirname(p) :
+{
+    var string t = to_string(p)
+    var int n = str_len(t)
+    var int i = n - 1
+    while (i >= 0) {
+        var string c = str_char_at(t, i)
+        if (c == `/` || c == `\\`) {
+            return str_sub(t, 0, i)
+        }
+        i = i - 1
+    }
+    return ``
+}
+
+// vf_remote_join：远程 POSIX 路径拼接
+function vf_remote_join(base, name) :
+{
+    var string b = to_string(base)
+    if (str_len(b) == 0) {
+        return `/` + to_string(name)
+    }
+    if (str_char_at(b, str_len(b) - 1) == `/`) {
+        return b + to_string(name)
+    }
+    return b + `/` + to_string(name)
+}
+
+// vf_local_join：本地路径拼接（分隔符自适应）
+function vf_local_join(base, name) :
+{
+    var string b = to_string(base)
+    if (str_len(b) == 0) {
+        return to_string(name)
+    }
+    var string last = str_char_at(b, str_len(b) - 1)
+    if (last == `/` || last == `\\`) {
+        return b + to_string(name)
+    }
+    return b + `/` + to_string(name)
+}
+
+// vf_pad：按码点补齐/截断（CJK 双宽未特判——N4，与 Shell 一致）
+function vf_pad(str, width) :
+{
+    var string t = to_string(str)
+    var int n = str_len(t)
+    if (n >= width) {
+        return str_sub(t, 0, width)
+    }
+    return t + str_repeat(` `, width - n)
+}
+
+// vf_bar：进度条 [####----]；total<=0 → 全 ?
+function vf_bar(bytes, total, width) :
+{
+    if (width <= 0) {
+        width = 1
+    }
+    if (total <= 0) {
+        return `[` + str_repeat(`?`, width) + `]`
+    }
+    var int done = 0
+    if (bytes > 0) {
+        done = bytes * width / total
+    }
+    if (done > width) {
+        done = width
+    }
+    if (done < 0) {
+        done = 0
+    }
+    return `[` + str_repeat(`#`, done) + str_repeat(`-`, width - done) + `]`
+}
+
+function vf_pct(bytes, total) :
+{
+    if (total <= 0) {
+        return `--%`
+    }
+    var int p = bytes * 100 / total
+    if (p > 100) {
+        p = 100
+    }
+    if (p < 0) {
+        p = 0
+    }
+    return to_string(p) + `%`
+}
+
+// vf_build_entry：sftp readdir 项 {name,longname,attrs} → 视图项 {name,size,is_dir,perms,date}
+//   longname 优先（含类型/权限/日期串）；缺字段回退 attrs（size/permissions）。
+function vf_build_entry(ent) :
+{
+    var dict out = dict_new()
+    var string name = to_string(dict_get(ent, `name`))
+    dict_set(out, `name`, name)
+    var dict ln = dict_new()
+    var any lnv = dict_get(ent, `longname`)
+    if (type_of(lnv) == `string`) {
+        var any parsed = s.sftp_parse_longname(to_string(lnv))
+        if (type_of(parsed) == `dict`) {
+            ln = parsed
+        }
+    }
+    var dict attrs = dict_new()
+    var any av = dict_get(ent, `attrs`)
+    if (type_of(av) == `dict`) {
+        attrs = av
+    }
+    var int ok = 0
+    if (dict_has(ln, `ok`)) {
+        ok = dict_get(ln, `ok`)
+    }
+    var int isdir = 0
+    if (ok == 1) {
+        isdir = dict_get(ln, `is_dir`)
+    } else {
+        if (dict_has(attrs, `permissions`)) {
+            if (bit_and(dict_get(attrs, `permissions`), SFTP_S_IFMT) == SFTP_S_IFDIR) {
+                isdir = 1
+            }
+        }
+    }
+    dict_set(out, `is_dir`, isdir)
+    var int size = -1
+    if (dict_has(attrs, `size`)) {
+        size = dict_get(attrs, `size`)
+    } else {
+        if (ok == 1) {
+            size = dict_get(ln, `size`)
+        }
+    }
+    dict_set(out, `size`, size)
+    var string perms = ``
+    if (ok == 1) {
+        perms = to_string(dict_get(ln, `perms`))
+    } else {
+        if (dict_has(attrs, `permissions`)) {
+            perms = vf_fmt_perms(dict_get(attrs, `permissions`))
+        }
+    }
+    dict_set(out, `perms`, perms)
+    var string date = ``
+    if (ok == 1) {
+        date = to_string(dict_get(ln, `date`))
+    }
+    dict_set(out, `date`, date)
+    return out
+}
+
+// vf_entry_less：a 应排在 b 前 → 1（`..` 最前，目录先于文件，同类按名字节序）
+function vf_entry_less(a, b) :
+{
+    var string an = to_string(dict_get(a, `name`))
+    var string bn = to_string(dict_get(b, `name`))
+    if (an == `..`) {
+        return 1
+    }
+    if (bn == `..`) {
+        return 0
+    }
+    var int ad = dict_get(a, `is_dir`)
+    var int bd = dict_get(b, `is_dir`)
+    if (ad != bd) {
+        if (ad == 1) {
+            return 1
+        }
+        return 0
+    }
+    if (an < bn) {
+        return 1
+    }
+    return 0
+}
+
+// vf_sort_entries：插入排序（稳定，目录规模小）
+function vf_sort_entries(entries) :
+{
+    var list out = list_new()
+    var int i = 0
+    while (i < list_size(entries)) {
+        var dict e = list_get(entries, i)
+        var int j = list_size(out)
+        var int placed = 0
+        while (placed == 0) {
+            if (j <= 0) {
+                placed = 1
+            } else {
+                var dict prev = list_get(out, j - 1)
+                if (vf_entry_less(e, prev) == 1) {
+                    j = j - 1
+                } else {
+                    placed = 1
+                }
+            }
+        }
+        list_insert(out, j, e)
+        i = i + 1
+    }
+    return out
+}
+
+// vf_entry_line（纯）：条目 → 列表行文本（N4：多列 = 文本拼接）
+function vf_entry_line(e) :
+{
+    var string nm = to_string(dict_get(e, `name`))
+    var int isdir = to_int(dict_get(e, `is_dir`))
+    var string disp = nm
+    if (isdir == 1) {
+        disp = nm + `/`
+    }
+    return vf_pad(disp, 26) + vf_pad(vf_fmt_size(to_int(dict_get(e, `size`)), isdir), 10) + vf_pad(to_string(dict_get(e, `date`)), 18) + to_string(dict_get(e, `perms`))
+}
+
+// vf_xfer_line（纯）：任务 dict → 队列行。终态不显示速度（易变——golden 确定性）。
+function vf_xfer_line(task) :
+{
+    var int id = to_int(dict_get(task, `id`))
+    var string type = to_string(dict_get(task, `type`))
+    var string arrow = `↓`
+    if (type == `upload`) {
+        arrow = `↑`
+    }
+    var string nm = vf_basename(to_string(dict_get(task, `title`)))
+    var int bytes = to_int(dict_get(task, `bytes`))
+    var int total = to_int(dict_get(task, `total`))
+    var string st = to_string(dict_get(task, `state`))
+    var string line = `#` + to_string(id) + ` ` + arrow + ` ` + vf_pad(nm, 18)
+    if (total > 0) {
+        line = line + ` ` + vf_bar(bytes, total, 12) + ` ` + vf_pad(vf_pct(bytes, total), 5)
+    } else {
+        line = line + ` ` + vf_pad(tasks.format_bytes(bytes) + ` 已传`, 19)
+    }
+    if (st == `active` || st == `queued`) {
+        var string spd = `-`
+        if (to_int(dict_get(task, `has_speed`)) == 1) {
+            spd = tasks.format_speed(to_int(dict_get(task, `speed_bps`)))
+        }
+        line = line + ` ` + vf_pad(spd, 9)
+    }
+    if (st == `queued`) {
+        line = line + ` 排队`
+    }
+    if (st == `done`) {
+        line = line + ` ✓`
+        var any trv = s.sftp_get_transfer(id)
+        if (type_of(trv) == `dict`) {
+            if (to_string(dict_get(trv, `sha`)) != ``) {
+                line = line + ` sha✓`
+            }
+            if (to_int(dict_get(trv, `paused`)) == 1) {
+                line = line + ` ⏸`
+            }
+        }
+    }
+    if (st == `error`) {
+        var string err = to_string(dict_get(task, `error`))
+        if (str_len(err) > 40) {
+            err = str_sub(err, 0, 40)
+        }
+        line = line + ` ✗ ` + err
+    }
+    if (st == `cancelled`) {
+        line = line + ` 已取消`
+    }
+    if (st == `active`) {
+        var any trv2 = s.sftp_get_transfer(id)
+        if (type_of(trv2) == `dict`) {
+            if (to_int(dict_get(trv2, `paused`)) == 1) {
+                line = line + ` ⏸`
+            }
+        }
+    }
+    return line
+}
+
+// vf_viewer_cmd（纯）：预览模式 → shell 命令（`--` 防名字以 - 开头；shfs_quote 单引号逸出）
+function vf_viewer_cmd(mode, path) :
+{
+    var string q = hf.shfs_quote(to_string(path))
+    if (mode == `tail`) {
+        return `tail -n ` + to_string(VF_PREVIEW_LINES) + ` -- ` + q
+    }
+    return `head -n ` + to_string(VF_PREVIEW_LINES) + ` -- ` + q
+}
+
+function vf_viewer_title(mode) :
+{
+    if (mode == `tail`) {
+        return `后 ` + to_string(VF_PREVIEW_LINES) + ` 行 (tail)`
+    }
+    return `前 ` + to_string(VF_PREVIEW_LINES) + ` 行 (head)`
+}
+
+// vf_viewer_lines_from（纯）：stdout → 去尾换行、按 \n 切、逐行去尾 \r
+function vf_viewer_lines_from(content) :
+{
+    var string body = hf.shfs_strip_cr(to_string(content))
+    var list raw = str_split(body, `\n`)
+    var list out = list_new()
+    var int i = 0
+    while (i < list_size(raw)) {
+        var string ln = to_string(list_get(raw, i))
+        var int n = str_len(ln)
+        if (n > 0 && str_char_at(ln, n - 1) == `\r`) {
+            ln = str_sub(ln, 0, n - 1)
+        }
+        list_push(out, ln)
+        i = i + 1
+    }
+    return out
+}
+
+// ==================== 装配（统一协议）====================
+
+function vf_build(page_frame) :
+{
+    PAGE = page_frame
+    if (BUILT == 1) {
+        return PAGE
+    }
+    // 路径栏：[cwd entry] [↑] [刷新]
+    var int row_path = gui.frame(PAGE)
+    gui.pack(row_path, side: `top`, fill: `x`, padx: 8, pady: 4)
+    W_PATH = gui.entry(row_path, text: ``, width: 40, placeholder: `远程路径（回车跳转）`, command: `vf_on_goto`)
+    gui.describe(W_PATH, name: `files-path`, hint: `当前远程目录；输入路径回车跳转`)
+    gui.pack(W_PATH, side: `left`, fill: `x`, expand: true)
+    W_BTN_UP = gui.button(row_path, `↑`, command: `vf_on_up`)
+    gui.describe(W_BTN_UP, name: `files-up`, hint: `上一级目录`)
+    gui.pack(W_BTN_UP, side: `left`, padx: 4)
+    W_BTN_REFRESH = gui.button(row_path, `刷新`, command: `vf_on_refresh`)
+    gui.describe(W_BTN_REFRESH, name: `files-refresh`, hint: `重新加载当前目录（F5）`)
+    gui.pack(W_BTN_REFRESH, side: `left`)
+    // 远端文件列表（多选：Ctrl/Shift 点击，库原生）
+    W_LIST = gui.listbox(PAGE, items: list_new(), height: 14, width: 64, selectmode: `multiple`, on_submit: `vf_on_list_submit`)
+    gui.describe(W_LIST, name: `files-list`, hint: `远端文件；单击选择、Ctrl/Shift 多选、双击目录进入/文件预览`)
+    gui.pack(W_LIST, side: `top`, fill: `both`, expand: true, padx: 8)
+    // 工具条：[下载] [上传] [新建目录] [重命名] [删除]
+    var int row_tools = gui.frame(PAGE)
+    gui.pack(row_tools, side: `top`, fill: `x`, padx: 8, pady: 2)
+    W_BTN_DL = gui.button(row_tools, `下载`, command: `vf_on_download`)
+    gui.describe(W_BTN_DL, name: `files-download`, hint: `下载选中文件到本地（原生目录/另存对话框；v1 不递归目录）`)
+    gui.pack(W_BTN_DL, side: `left`)
+    W_BTN_UL = gui.button(row_tools, `上传`, command: `vf_on_upload`)
+    gui.describe(W_BTN_UL, name: `files-upload`, hint: `上传本地文件到当前目录（可多选）`)
+    gui.pack(W_BTN_UL, side: `left`, padx: 4)
+    W_BTN_MKDIR = gui.button(row_tools, `新建目录`, command: `vf_on_mkdir`)
+    gui.describe(W_BTN_MKDIR, name: `files-mkdir`)
+    gui.pack(W_BTN_MKDIR, side: `left`, padx: 4)
+    W_BTN_RENAME = gui.button(row_tools, `重命名`, command: `vf_on_rename`)
+    gui.describe(W_BTN_RENAME, name: `files-rename`, hint: `重命名选中项（需恰好 1 项）`)
+    gui.pack(W_BTN_RENAME, side: `left`, padx: 4)
+    W_BTN_DELETE = gui.button(row_tools, `删除`, command: `vf_on_delete`)
+    gui.describe(W_BTN_DELETE, name: `files-delete`, hint: `删除选中项（页内确认）`)
+    gui.pack(W_BTN_DELETE, side: `left`, padx: 4)
+    // 传输队列（tasks 注册表快照）+ 队列工具条
+    W_XFER = gui.listbox(PAGE, items: list_new(), height: 5, width: 64, selectmode: `single`)
+    gui.describe(W_XFER, name: `files-queue`, hint: `传输队列（进度/速度/状态）；选中行后可取消/暂停/校验`)
+    gui.pack(W_XFER, side: `top`, fill: `x`, padx: 8, pady: 2)
+    var int row_qtools = gui.frame(PAGE)
+    gui.pack(row_qtools, side: `top`, fill: `x`, padx: 8, pady: 2)
+    gui.pack(gui.label(row_qtools, `传输队列`), side: `left`)
+    W_BTN_CANCEL = gui.button(row_qtools, `取消传输`, command: `vf_on_cancel`)
+    gui.describe(W_BTN_CANCEL, name: `files-cancel`, hint: `取消选中的传输（半成品删除）`)
+    gui.pack(W_BTN_CANCEL, side: `left`, padx: 8)
+    W_BTN_PAUSE = gui.button(row_qtools, `暂停/继续`, command: `vf_on_pause`)
+    gui.describe(W_BTN_PAUSE, name: `files-pause`, hint: `暂停/继续选中传输（仅 SFTP 后端）`)
+    gui.pack(W_BTN_PAUSE, side: `left`, padx: 4)
+    W_BTN_VERIFY = gui.button(row_qtools, `校验`, command: `vf_on_verify`)
+    gui.describe(W_BTN_VERIFY, name: `files-verify`, hint: `重算本地文件 sha256 与传输记录比对（仅 SFTP 后端）`)
+    gui.pack(W_BTN_VERIFY, side: `left`, padx: 4)
+    // 页内三态容器（confirm/input 帧按需 pack/forget——docs/02 §6）
+    W_STATE = gui.frame(PAGE)
+    gui.pack(W_STATE, side: `top`, fill: `x`, padx: 8, pady: 2)
+    W_CONFIRM = gui.frame(W_STATE)
+    W_CONFIRM_TXT = gui.label(W_CONFIRM, ``)
+    gui.describe(W_CONFIRM_TXT, name: `files-confirm-text`)
+    gui.pack(W_CONFIRM_TXT, side: `left`, padx: 4)
+    W_CONFIRM_YES = gui.button(W_CONFIRM, `确认`, command: `vf_confirm_yes`)
+    gui.describe(W_CONFIRM_YES, name: `files-confirm-yes`)
+    gui.pack(W_CONFIRM_YES, side: `left`, padx: 8)
+    W_CONFIRM_NO = gui.button(W_CONFIRM, `取消`, command: `vf_confirm_no`)
+    gui.describe(W_CONFIRM_NO, name: `files-confirm-no`)
+    gui.pack(W_CONFIRM_NO, side: `left`)
+    W_INPUT = gui.frame(W_STATE)
+    W_INPUT_PROMPT = gui.label(W_INPUT, ``)
+    gui.describe(W_INPUT_PROMPT, name: `files-input-prompt`)
+    gui.pack(W_INPUT_PROMPT, side: `left`, padx: 4)
+    W_INPUT_ENTRY = gui.entry(W_INPUT, text: ``, width: 30, command: `vf_input_ok`)
+    gui.describe(W_INPUT_ENTRY, name: `files-input-entry`)
+    gui.pack(W_INPUT_ENTRY, side: `left`, padx: 4)
+    W_INPUT_OK = gui.button(W_INPUT, `确定`, command: `vf_input_ok`)
+    gui.describe(W_INPUT_OK, name: `files-input-ok`)
+    gui.pack(W_INPUT_OK, side: `left`, padx: 4)
+    W_INPUT_CANCEL = gui.button(W_INPUT, `取消`, command: `vf_input_cancel`)
+    gui.describe(W_INPUT_CANCEL, name: `files-input-cancel`)
+    gui.pack(W_INPUT_CANCEL, side: `left`)
+    // 消息行
+    W_MSG = gui.label(PAGE, ``)
+    gui.describe(W_MSG, name: `files-msg`, hint: `操作结果/错误消息`)
+    gui.pack(W_MSG, side: `top`, fill: `x`, padx: 8, pady: 2)
+    BUILT = 1
+    return PAGE
+}
+
+function vf_on_show() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    if (LOADED == 0 && conn.conn_is_connected() == 1) {
+        AUTOLOAD = 1     // 懒连接语义：进页首次才建 SFTP 子系统/加载目录（refresh 首拍执行）
+    }
+    gui_bus.bus_set_hint(`双击=进入/预览 · Ctrl/Shift+点击=多选 · 空格=切换选中 · F5=刷新 · Del=删除`)
+    if (STATE == `browse`) {
+        vf_try_focus(W_LIST)
+    }
+    return 1
+}
+
+function vf_on_hide() :
+{
+    // 离开本页：焦点交锚点（取消焦点无通道——G0 实测；spike4：锚点适合非键盘视图停车）
+    gui_bus.bus_focus_anchor()
+    return 1
+}
+
+// render tick（40ms）入口：懒加载 + 队列/消息刷新（幂等，变化才动控件）
+function vf_refresh() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    if (AUTOLOAD == 1) {
+        if (conn.conn_is_connected() == 1 && gui_bus.bus_connecting() == 0) {
+            AUTOLOAD = 0
+            if (LOADED == 0) {
+                vf_load_dir(`.`)
+            }
+        }
+    }
+    vf_refresh_queue()
+    if (gui.text(W_MSG) != MSG) {
+        gui.set_text(W_MSG, MSG)
+    }
+    return 1
+}
+
+// 全局保留键已过滤（main），这里收当前视图按键：F5 刷新 / Delete 删除 / Esc 退出页内态
+function vf_on_reserve_key(key, mods) :
+{
+    var string k = str_lower(to_string(key))
+    if (k == `escape`) {
+        if (STATE != `browse`) {
+            vf_close_state()
+            vf_set_msg(`已取消`)
+            return 1
+        }
+        return 0
+    }
+    if (STATE != `browse`) {
+        return 0
+    }
+    if (k == `f5`) {
+        vf_reload()
+        return 1
+    }
+    if (k == `delete`) {
+        vf_on_delete(null)
+        return 1
+    }
+    return 0
+}
+
+// ==================== 状态存取 ====================
+
+// focus 可抛（控件刚 pack 未及布局/被挤不可见时——G4 锚点实测同款）：失败不致命，用户可点击
+function vf_try_focus(w) :
+{
+    try {
+        gui.focus(w)
+        return 1
+    } catch (e) {
+        return 0
+    }
+}
+
+function vf_set_msg(m) :
+{
+    MSG = to_string(m)
+    if (str_len(MSG) > VF_MSG_CAP) {
+        MSG = str_sub(MSG, 0, VF_MSG_CAP)
+    }
+    if (BUILT == 1 && gui.text(W_MSG) != MSG) {
+        gui.set_text(W_MSG, MSG)
+    }
+    return 0
+}
+
+// 网络操作守卫：连接建立期拒绝（G2 单读者教训——同步 op 会偷 connect worker 的认证包）
+function vf_net_ok() :
+{
+    if (VF_TEST_NET == 1) {
+        return 1
+    }
+    if (gui_bus.bus_connecting() == 1) {
+        vf_set_msg(`连接建立中，请稍候`)
+        return 0
+    }
+    if (conn.conn_is_connected() != 1) {
+        vf_set_msg(`未连接，无法操作`)
+        return 0
+    }
+    return 1
+}
+
+// ==================== 后端选择（SFTP 优先，失败回退 shell(ls/cat)——快照逻辑界面不感知）====================
+
+function vf_backend() :
+{
+    return BACKEND
+}
+
+// 首次决定后端（懒连接）：试 SFTP 子系统，失败回退 shell。决定后缓存，不重复尝试。
+function vf_ensure_backend() :
+{
+    if (BACKEND != ``) {
+        return BACKEND
+    }
+    if (conn.conn_is_connected() != 1) {
+        return ``
+    }
+    if (s.sftp_is_connected() == 1) {
+        BACKEND = `sftp`
+        return BACKEND
+    }
+    if (s.sftp_connect(VF_TIMEOUT) >= 0) {
+        BACKEND = `sftp`
+        return BACKEND
+    }
+    BACKEND = `shell`
+    vf_set_msg(`SFTP 不可用，已回退 shell(ls/cat)：` + s.sftp_last_error())
+    return BACKEND
+}
+
+// ==================== 目录加载 ====================
+
+function vf_load_dir(path) :
+{
+    if (vf_net_ok() != 1) {
+        return 0
+    }
+    var string backend = vf_ensure_backend()
+    if (backend == `shell`) {
+        return vf_load_dir_shell(path)
+    }
+    if (backend != `sftp`) {
+        return 0
+    }
+    return vf_load_dir_sftp(path)
+}
+
+function vf_load_dir_sftp(path) :
+{
+    var any rp = s.sftp_realpath(path, VF_TIMEOUT)
+    var string rpath = to_string(path)
+    if (type_of(rp) != `notfound`) {
+        rpath = to_string(rp)
+    }
+    var any hv = s.sftp_opendir(rpath, VF_TIMEOUT)
+    if (type_of(hv) == `notfound`) {
+        vf_set_msg(`打开目录失败：` + s.sftp_last_error())
+        return 0
+    }
+    var any ents = s.sftp_readdir_all(hv, VF_TIMEOUT)
+    s.sftp_close_handle(hv, VF_TIMEOUT)
+    if (type_of(ents) == `notfound`) {
+        vf_set_msg(`读取目录失败：` + s.sftp_last_error())
+        return 0
+    }
+    var list built = list_new()
+    var int i = 0
+    while (i < list_size(ents)) {
+        var dict e = list_get(ents, i)
+        if (to_string(dict_get(e, `name`)) != `.`) {
+            list_push(built, vf_build_entry(e))
+        }
+        i = i + 1
+    }
+    vf_apply_entries(vf_sort_entries(built), rpath)
+    return 1
+}
+
+// shell 后端：exec `ls -l -a` 解析（shfs_ls 已产出视图条目形状）
+function vf_load_dir_shell(path) :
+{
+    var string rpath = to_string(hf.shfs_realpath(path, VF_TIMEOUT))
+    var any ents = hf.shfs_ls(rpath, VF_TIMEOUT)
+    if (type_of(ents) == `notfound`) {
+        vf_set_msg(`列目录失败：` + hf.shfs_last_error())
+        return 0
+    }
+    var list built = list_new()
+    var int i = 0
+    while (i < list_size(ents)) {
+        var dict e = list_get(ents, i)
+        if (to_string(dict_get(e, `name`)) != `.`) {
+            list_push(built, e)
+        }
+        i = i + 1
+    }
+    vf_apply_entries(vf_sort_entries(built), rpath)
+    vf_set_msg(`shell 后端（无 SFTP）`)
+    return 1
+}
+
+function vf_apply_entries(entries, rpath) :
+{
+    ENTRIES = entries
+    CWD = to_string(rpath)
+    LOADED = 1
+    vf_render_list()
+    return 1
+}
+
+function vf_render_list() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    var list rows = list_new()
+    for each (e in ENTRIES) {
+        list_push(rows, vf_entry_line(e))
+    }
+    gui.listbox_set(W_LIST, rows)
+    gui.set_text(W_PATH, CWD)
+    return 1
+}
+
+function vf_reload() :
+{
+    if (LOADED == 0) {
+        return vf_load_dir(`.`)
+    }
+    return vf_load_dir(CWD)
+}
+
+// ==================== 列表交互 ====================
+
+// 双击/回车：目录（含 `..`）进入；文件 → 预览
+function vf_on_list_submit(ev) :
+{
+    var int row = to_int(dict_get(ev, `arg`))
+    var any ev2 = list_get(ENTRIES, row)
+    if (type_of(ev2) != `dict`) {
+        return 0
+    }
+    var dict e = ev2
+    var string nm = to_string(dict_get(e, `name`))
+    if (to_int(dict_get(e, `is_dir`)) == 1) {
+        vf_load_dir(vf_remote_join(CWD, nm))
+        return 1
+    }
+    vf_open_preview(nm)
+    return 1
+}
+
+function vf_on_goto(ev) :
+{
+    var string p = str_trim(gui.text(W_PATH))
+    if (str_len(p) == 0) {
+        vf_set_msg(`路径为空`)
+        return 0
+    }
+    return vf_load_dir(p)
+}
+
+function vf_on_up(ev) :
+{
+    if (LOADED == 0) {
+        vf_set_msg(`目录未加载`)
+        return 0
+    }
+    return vf_load_dir(vf_remote_join(CWD, `..`))
+}
+
+function vf_on_refresh(ev) :
+{
+    return vf_reload()
+}
+
+// 选中项（listbox 多选原生）；无选中 → 光标行。均排除 `..`。
+function vf_targets() :
+{
+    var list out = list_new()
+    if (BUILT == 0) {
+        return out
+    }
+    var list sel = gui.listbox_selection(W_LIST)
+    if (list_size(sel) > 0) {
+        for each (r in sel) {
+            var any ev3 = list_get(ENTRIES, to_int(r))
+            if (type_of(ev3) == `dict`) {
+                if (to_string(dict_get(ev3, `name`)) != `..`) {
+                    list_push(out, ev3)
+                }
+            }
+        }
+        return out
+    }
+    var int cur = to_int(gui.get_value(W_LIST))
+    if (cur >= 0) {
+        var any ev4 = list_get(ENTRIES, cur)
+        if (type_of(ev4) == `dict`) {
+            if (to_string(dict_get(ev4, `name`)) != `..`) {
+                list_push(out, ev4)
+            }
+        }
+    }
+    return out
+}
+
+// ==================== 页内三态（confirm/input——docs/02 §6 不可嵌套纪律）====================
+
+function vf_open_confirm(text) :
+{
+    STATE = `confirm`
+    gui.set_text(W_CONFIRM_TXT, to_string(text))
+    gui.pack(W_CONFIRM, fill: `x`)
+    gui.forget(W_INPUT)
+    vf_try_focus(W_CONFIRM_YES)
+    return 1
+}
+
+function vf_open_input(prompt, dflt, action) :
+{
+    STATE = `input`
+    INPUT_ACTION = to_string(action)
+    gui.set_text(W_INPUT_PROMPT, to_string(prompt))
+    gui.set_text(W_INPUT_ENTRY, to_string(dflt))
+    gui.pack(W_INPUT, fill: `x`)
+    gui.forget(W_CONFIRM)
+    vf_try_focus(W_INPUT_ENTRY)
+    return 1
+}
+
+function vf_close_state() :
+{
+    STATE = `browse`
+    PENDING_ACTION = ``
+    INPUT_ACTION = ``
+    if (BUILT == 1) {
+        gui.forget(W_CONFIRM)
+        gui.forget(W_INPUT)
+        vf_try_focus(W_LIST)
+    }
+    return 1
+}
+
+function vf_confirm_yes(ev) :
+{
+    var string action = PENDING_ACTION
+    vf_close_state()
+    if (action == `delete`) {
+        return vf_do_delete()
+    }
+    return 0
+}
+
+function vf_confirm_no(ev) :
+{
+    vf_close_state()
+    vf_set_msg(`已取消`)
+    return 1
+}
+
+function vf_input_ok(ev) :
+{
+    var string action = INPUT_ACTION
+    var string buf = str_trim(gui.text(W_INPUT_ENTRY))
+    vf_close_state()
+    if (buf == ``) {
+        vf_set_msg(`空输入，已取消`)
+        return 0
+    }
+    if (action == `mkdir`) {
+        return vf_do_mkdir(buf)
+    }
+    if (action == `rename`) {
+        return vf_do_rename(buf)
+    }
+    return 0
+}
+
+function vf_input_cancel(ev) :
+{
+    vf_close_state()
+    vf_set_msg(`已取消输入`)
+    return 1
+}
+
+// ==================== 动作（工具条按钮——破坏性动作全部真按钮，docs/02 §8 纪律②）====================
+
+function vf_on_mkdir(ev) :
+{
+    if (vf_net_ok() != 1 || LOADED == 0) {
+        return 0
+    }
+    return vf_open_input(`新建目录名`, ``, `mkdir`)
+}
+
+function vf_on_rename(ev) :
+{
+    if (vf_net_ok() != 1 || LOADED == 0) {
+        return 0
+    }
+    var list t = vf_targets()
+    if (list_size(t) != 1) {
+        vf_set_msg(`重命名需恰好选中 1 项`)
+        return 0
+    }
+    var string nm = to_string(dict_get(list_get(t, 0), `name`))
+    RENAME_FROM = nm
+    return vf_open_input(`重命名 ` + nm + ` 为`, nm, `rename`)
+}
+
+function vf_on_delete(ev) :
+{
+    if (vf_net_ok() != 1 || LOADED == 0) {
+        return 0
+    }
+    var list t = vf_targets()
+    if (list_size(t) == 0) {
+        vf_set_msg(`无选中项可删除`)
+        return 0
+    }
+    // 确认文案列出前 3 个名字（多了以 … 收尾）
+    var string names = ``
+    var int i = 0
+    while (i < list_size(t) && i < 3) {
+        if (i > 0) {
+            names = names + `、`
+        }
+        names = names + to_string(dict_get(list_get(t, i), `name`))
+        i = i + 1
+    }
+    if (list_size(t) > 3) {
+        names = names + ` …`
+    }
+    PENDING_ACTION = `delete`
+    vf_open_confirm(`删除 ` + to_string(list_size(t)) + ` 项（` + names + `）？不可恢复`)
+    return 1
+}
+
+function vf_do_delete() :
+{
+    var list t = vf_targets()
+    if (list_size(t) == 0) {
+        vf_set_msg(`无选中项可删除`)
+        return 0
+    }
+    var int ok = 0
+    var int fail = 0
+    var int i = 0
+    while (i < list_size(t)) {
+        var dict e = list_get(t, i)
+        var string remote = vf_remote_join(CWD, to_string(dict_get(e, `name`)))
+        var any r = 0
+        if (BACKEND == `shell`) {
+            if (to_int(dict_get(e, `is_dir`)) == 1) {
+                r = hf.shfs_rmdir(remote, VF_TIMEOUT)
+            } else {
+                r = hf.shfs_rm(remote, VF_TIMEOUT)
+            }
+        } else {
+            if (to_int(dict_get(e, `is_dir`)) == 1) {
+                r = s.sftp_rmdir(remote, VF_TIMEOUT)
+            } else {
+                r = s.sftp_remove(remote, VF_TIMEOUT)
+            }
+        }
+        if (type_of(r) == `notfound`) {
+            fail = fail + 1
+        } else {
+            ok = ok + 1
+        }
+        i = i + 1
+    }
+    var string m = `删除完成：成功 ` + to_string(ok) + ` 失败 ` + to_string(fail)
+    if (fail > 0) {
+        if (BACKEND == `shell`) {
+            m = m + `（` + hf.shfs_last_error() + `）`
+        } else {
+            m = m + `（` + s.sftp_last_error() + `）`
+        }
+    }
+    vf_set_msg(m)
+    vf_reload()
+    return ok
+}
+
+function vf_do_mkdir(name) :
+{
+    var any r = 0
+    var string remote = vf_remote_join(CWD, to_string(name))
+    if (BACKEND == `shell`) {
+        r = hf.shfs_mkdir(remote, VF_TIMEOUT)
+    } else {
+        r = s.sftp_mkdir(remote, VF_TIMEOUT)
+    }
+    if (type_of(r) == `notfound`) {
+        if (BACKEND == `shell`) {
+            vf_set_msg(`新建目录失败：` + hf.shfs_last_error())
+        } else {
+            vf_set_msg(`新建目录失败：` + s.sftp_last_error())
+        }
+        return 0
+    }
+    vf_set_msg(`已新建目录 ` + to_string(name))
+    vf_reload()
+    return 1
+}
+
+function vf_do_rename(newname) :
+{
+    if (RENAME_FROM == ``) {
+        vf_set_msg(`无重命名来源`)
+        return 0
+    }
+    var string from = RENAME_FROM
+    RENAME_FROM = ``
+    var any r = 0
+    if (BACKEND == `shell`) {
+        r = hf.shfs_mv(vf_remote_join(CWD, from), vf_remote_join(CWD, newname), VF_TIMEOUT)
+    } else {
+        r = s.sftp_rename(vf_remote_join(CWD, from), vf_remote_join(CWD, newname), VF_TIMEOUT)
+    }
+    if (type_of(r) == `notfound`) {
+        if (BACKEND == `shell`) {
+            vf_set_msg(`重命名失败：` + hf.shfs_last_error())
+        } else {
+            vf_set_msg(`重命名失败：` + s.sftp_last_error())
+        }
+        return 0
+    }
+    vf_set_msg(`已重命名 ` + from + ` → ` + to_string(newname))
+    vf_reload()
+    return 1
+}
+
+// ==================== 下载/上传（原生文件对话框，经 gui_bus 串行队列）====================
+
+function vf_default_local_dir() :
+{
+    if (LAST_LOCAL_DIR != ``) {
+        return LAST_LOCAL_DIR
+    }
+    return dir_current()
+}
+
+function vf_on_download(ev) :
+{
+    if (vf_net_ok() != 1 || LOADED == 0) {
+        return 0
+    }
+    var list t = vf_targets()
+    var list files = list_new()
+    var int skipped = 0
+    for each (e in t) {
+        if (to_int(dict_get(e, `is_dir`)) == 1) {
+            skipped = skipped + 1
+        } else {
+            list_push(files, e)
+        }
+    }
+    if (list_size(files) == 0) {
+        if (skipped > 0) {
+            vf_set_msg(`选中项均为目录——v1 下载不递归`)
+        } else {
+            vf_set_msg(`无选中项可下载`)
+        }
+        return 0
+    }
+    dict_clear(FD_CTX)
+    dict_set(FD_CTX, `action`, `download`)
+    dict_set(FD_CTX, `files`, files)
+    dict_set(FD_CTX, `skipped`, skipped)
+    dict_set(FD_CTX, `single`, 0)
+    var string kind = `folder`
+    var any loc = vf_default_local_dir()
+    if (list_size(files) == 1) {
+        // 单文件 → 另存为（可改名）；多文件 → 选目录
+        kind = `save`
+        dict_set(FD_CTX, `single`, 1)
+        loc = vf_local_join(vf_default_local_dir(), to_string(dict_get(list_get(files, 0), `name`)))
+    }
+    gui_bus.bus_file_dialog(`vf_fd_result`, kind, false, loc)
+    return 1
+}
+
+function vf_on_upload(ev) :
+{
+    if (vf_net_ok() != 1 || LOADED == 0) {
+        return 0
+    }
+    dict_clear(FD_CTX)
+    dict_set(FD_CTX, `action`, `upload`)
+    gui_bus.bus_file_dialog(`vf_fd_result`, `open`, true, vf_default_local_dir())
+    return 1
+}
+
+// 对话框回调（gui_bus 派发；status != ok / paths 空 = 取消）
+function vf_fd_result(ev) :
+{
+    var string st = to_string(dict_get(ev, `status`))
+    var any paths = dict_get(ev, `paths`)
+    if (st != `ok` || type_of(paths) != `list` || list_size(paths) == 0) {
+        if (st == `error`) {
+            var any errv = dict_get(ev, `error`)
+            var string errs = `未知原因`
+            if (type_of(errv) == `string`) {
+                errs = to_string(errv)
+            }
+            vf_set_msg(`文件对话框失败：` + errs)
+        } else {
+            vf_set_msg(`文件对话框取消`)
+        }
+        return 0
+    }
+    var string action = to_string(dict_get(FD_CTX, `action`))
+    if (action == `download`) {
+        return vf_fd_download(paths)
+    }
+    if (action == `upload`) {
+        return vf_fd_upload(paths)
+    }
+    return 0
+}
+
+function vf_fd_download(paths) :
+{
+    var any fv = dict_get(FD_CTX, `files`)
+    if (type_of(fv) != `list`) {
+        return 0
+    }
+    var list files = fv
+    var int skipped = to_int(dict_get(FD_CTX, `skipped`))
+    var int started = 0
+    if (to_int(dict_get(FD_CTX, `single`)) == 1 && list_size(paths) >= 1) {
+        var string local = to_string(list_get(paths, 0))
+        LAST_LOCAL_DIR = vf_dirname(local)
+        started = started + vf_start_download(list_get(files, 0), local)
+    } else {
+        var string dir = to_string(list_get(paths, 0))
+        LAST_LOCAL_DIR = dir
+        var int i = 0
+        while (i < list_size(files)) {
+            var dict e = list_get(files, i)
+            started = started + vf_start_download(e, vf_local_join(dir, to_string(dict_get(e, `name`))))
+            i = i + 1
+        }
+    }
+    var string m = `已启动 ` + to_string(started) + ` 个下载`
+    if (skipped > 0) {
+        m = m + `（跳过 ` + to_string(skipped) + ` 个目录，v1 不递归）`
+    }
+    vf_set_msg(m)
+    return started
+}
+
+function vf_start_download(e, local) :
+{
+    var string remote = vf_remote_join(CWD, to_string(dict_get(e, `name`)))
+    var any tid = 0
+    if (BACKEND == `shell`) {
+        tid = hf.shfs_start_download(remote, to_string(local), dict_get(e, `size`), VF_TIMEOUT)
+        if (type_of(tid) == `notfound`) {
+            vf_set_msg(`启动下载失败：` + hf.shfs_last_error())
+            return 0
+        }
+    } else {
+        tid = s.sftp_start_download(remote, to_string(local))
+        if (type_of(tid) == `notfound`) {
+            vf_set_msg(`启动下载失败：` + s.sftp_last_error())
+            return 0
+        }
+    }
+    return 1
+}
+
+function vf_fd_upload(paths) :
+{
+    var int started = 0
+    var int i = 0
+    while (i < list_size(paths)) {
+        var string local = to_string(list_get(paths, i))
+        i = i + 1
+        if (file_exists(local) != 1) {
+            vf_set_msg(`本地文件不存在：` + local)
+            continue
+        }
+        if (LAST_LOCAL_DIR == ``) {
+            LAST_LOCAL_DIR = vf_dirname(local)
+        }
+        var string remote = vf_remote_join(CWD, vf_basename(local))
+        var any tid = 0
+        if (BACKEND == `shell`) {
+            tid = hf.shfs_start_upload(local, remote, VF_TIMEOUT)
+            if (type_of(tid) == `notfound`) {
+                vf_set_msg(`启动上传失败：` + hf.shfs_last_error())
+                continue
+            }
+        } else {
+            tid = s.sftp_start_upload(local, remote)
+            if (type_of(tid) == `notfound`) {
+                vf_set_msg(`启动上传失败：` + s.sftp_last_error())
+                continue
+            }
+        }
+        started = started + 1
+    }
+    if (started > 0) {
+        vf_set_msg(`已启动 ` + to_string(started) + ` 个上传`)
+    }
+    return started
+}
+
+// ==================== 传输队列（tasks 快照）====================
+
+function vf_refresh_queue() :
+{
+    var list snap = tasks.tasks_snapshot()
+    var list tr = list_new()
+    for each (task in snap) {
+        var string ty = to_string(dict_get(task, `type`))
+        if (ty == `download` || ty == `upload`) {
+            list_push(tr, task)
+        }
+    }
+    var int start = 0
+    if (list_size(tr) > VF_MAX_QUEUE) {
+        start = list_size(tr) - VF_MAX_QUEUE
+    }
+    var list rows = list_new()
+    var list ids = list_new()
+    var int i = start
+    while (i < list_size(tr)) {
+        var dict task2 = list_get(tr, i)
+        list_push(rows, vf_xfer_line(task2))
+        list_push(ids, to_int(dict_get(task2, `id`)))
+        i = i + 1
+    }
+    if (vf_same_rows(rows, LAST_QUEUE) == 1) {
+        return 0
+    }
+    // 变化才重建；选中按 task id 恢复（listbox_set 会清选择）
+    var int selrow = to_int(gui.get_value(W_XFER))
+    var int selid = -1
+    if (selrow >= 0 && selrow < list_size(XFER_IDS)) {
+        selid = to_int(list_get(XFER_IDS, selrow))
+    }
+    gui.listbox_set(W_XFER, rows)
+    XFER_IDS = ids
+    if (selid >= 0) {
+        var int j = 0
+        while (j < list_size(ids)) {
+            if (to_int(list_get(ids, j)) == selid) {
+                gui.listbox_select(W_XFER, j)
+                j = list_size(ids)
+            }
+            j = j + 1
+        }
+    }
+    LAST_QUEUE = rows
+    return 1
+}
+
+function vf_same_rows(a, b) :
+{
+    if (list_size(a) != list_size(b)) {
+        return 0
+    }
+    var int i = 0
+    while (i < list_size(a)) {
+        if (to_string(list_get(a, i)) != to_string(list_get(b, i))) {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// 队列选中行 → task id（无选中 → -1）
+function vf_queue_sel_id() :
+{
+    var int row = to_int(gui.get_value(W_XFER))
+    if (row < 0 || row >= list_size(XFER_IDS)) {
+        return -1
+    }
+    return to_int(list_get(XFER_IDS, row))
+}
+
+function vf_task_state(id) :
+{
+    var any tk = tasks.tasks_get(id)
+    if (type_of(tk) != `dict`) {
+        return ``
+    }
+    return to_string(dict_get(tk, `state`))
+}
+
+function vf_on_cancel(ev) :
+{
+    var int id = vf_queue_sel_id()
+    if (id < 0) {
+        vf_set_msg(`请先在队列选中一行`)
+        return 0
+    }
+    var string st = vf_task_state(id)
+    if (st != `active` && st != `queued`) {
+        vf_set_msg(`任务 #` + to_string(id) + ` 已结束（` + st + `）`)
+        return 0
+    }
+    // shfs 在途 → shfs_cancel；否则走 sftp（含排队中）
+    var any xv = hf.shfs_get_transfer(id)
+    if (type_of(xv) == `dict`) {
+        hf.shfs_cancel(id)
+    } else {
+        s.sftp_cancel(id)
+    }
+    vf_set_msg(`已取消传输 #` + to_string(id))
+    return 1
+}
+
+function vf_on_pause(ev) :
+{
+    var int id = vf_queue_sel_id()
+    if (id < 0) {
+        vf_set_msg(`请先在队列选中一行`)
+        return 0
+    }
+    if (BACKEND != `sftp`) {
+        vf_set_msg(`shell 传输不支持暂停（cat 单流）`)
+        return 0
+    }
+    if (vf_task_state(id) != `active`) {
+        vf_set_msg(`任务 #` + to_string(id) + ` 非活动态`)
+        return 0
+    }
+    var any trv = s.sftp_get_transfer(id)
+    if (type_of(trv) != `dict`) {
+        vf_set_msg(`无传输记录（可能已排队）`)
+        return 0
+    }
+    if (to_int(dict_get(trv, `paused`)) == 1) {
+        s.sftp_set_paused(id, 0)
+        vf_set_msg(`已继续传输 #` + to_string(id))
+    } else {
+        s.sftp_set_paused(id, 1)
+        vf_set_msg(`已暂停传输 #` + to_string(id))
+    }
+    return 1
+}
+
+function vf_on_verify(ev) :
+{
+    var int id = vf_queue_sel_id()
+    if (id < 0) {
+        vf_set_msg(`请先在队列选中一行`)
+        return 0
+    }
+    var any trv = s.sftp_get_transfer(id)
+    if (type_of(trv) != `dict`) {
+        vf_set_msg(`无 SFTP 传输记录（shell 后端不支持校验）`)
+        return 0
+    }
+    var dict tr = trv
+    var string want = to_string(dict_get(tr, `sha`))
+    if (want == ``) {
+        vf_set_msg(`传输未完成，无校验记录`)
+        return 0
+    }
+    var string local = to_string(dict_get(tr, `local`))
+    if (file_exists(local) != 1) {
+        vf_set_msg(`本地文件不存在：` + local)
+        return 0
+    }
+    var string got = sha256_bytes(file_read_stream(local))
+    if (got == want) {
+        vf_set_msg(`校验一致 ` + vf_basename(local))
+    } else {
+        vf_set_msg(`校验不一致 ` + vf_basename(local))
+    }
+    return 1
+}
+
+// ==================== 预览（只读子窗口——docs/03 §9 注：非 gui.dialog）====================
+
+function vf_open_preview(name) :
+{
+    if (vf_net_ok() != 1) {
+        return 0
+    }
+    var string remote = vf_remote_join(CWD, to_string(name))
+    var any r = hf.shfs_run(vf_viewer_cmd(`head`, remote), VF_TIMEOUT)
+    if (type_of(r) == `notfound`) {
+        vf_set_msg(`预览失败：` + hf.shfs_last_error())
+        return 0
+    }
+    if (dict_has(r, `error`)) {
+        vf_set_msg(`预览超时`)
+        return 0
+    }
+    if (to_int(dict_get(r, `exit_status`)) != 0) {
+        vf_set_msg(`预览失败 (exit ` + to_string(dict_get(r, `exit_status`)) + `)`)
+        return 0
+    }
+    var string content = stream_to_str(dict_get(r, `stdout`))
+    if (W_PREVIEW != 0) {
+        gui.destroy(W_PREVIEW)
+        W_PREVIEW = 0
+        W_PREVIEW_TEXT = 0
+        W_PREVIEW_CLOSE = 0
+    }
+    var int pw = gui.window(`预览 ` + to_string(name) + ` — ` + vf_viewer_title(`head`), 680, 460, parent: gui_bus.bus_window())
+    // pack 次序纪律：固定件（按钮 side bottom）先 pack，弹性件（textarea fill+expand）后 pack——
+    // 反过来 textarea 占满 cavity，按钮被挤成 0 尺寸不可点（act 拒点未显示控件，E2E 实测）
+    W_PREVIEW_CLOSE = gui.button(pw, `关闭`, command: `vf_preview_close`)
+    gui.describe(W_PREVIEW_CLOSE, name: `files-preview-close`)
+    gui.pack(W_PREVIEW_CLOSE, side: `bottom`, pady: 4)
+    W_PREVIEW_TEXT = gui.textarea(pw, text: content, width: 80, height: 24, wrap: `none`, readonly: true)
+    gui.describe(W_PREVIEW_TEXT, name: `files-preview-text`, hint: `远端文件前 ` + to_string(VF_PREVIEW_LINES) + ` 行（只读，可选中复制）`)
+    gui.pack(W_PREVIEW_TEXT, fill: `both`, expand: true)
+    gui.on(pw, `close`, `vf_preview_onclose`)
+    W_PREVIEW = pw
+    vf_set_msg(`预览 ` + to_string(name) + `（` + vf_viewer_title(`head`) + `）`)
+    return 1
+}
+
+function vf_preview_close(ev) :
+{
+    if (W_PREVIEW != 0) {
+        gui.destroy(W_PREVIEW)
+    }
+    W_PREVIEW = 0
+    W_PREVIEW_TEXT = 0
+    W_PREVIEW_CLOSE = 0
+    return 1
+}
+
+function vf_preview_onclose(ev) :
+{
+    var int w = to_int(dict_get(ev, `window`))
+    gui.destroy(w)
+    W_PREVIEW = 0
+    W_PREVIEW_TEXT = 0
+    W_PREVIEW_CLOSE = 0
+    return 1
+}
+
+// ==================== 会话生命周期（main 挂接）====================
+
+function vf_session_start() :
+{
+    // 新会话：重置浏览态（懒连接语义重走）；队列保留（历史任务）
+    CWD = ``
+    ENTRIES = list_new()
+    LOADED = 0
+    AUTOLOAD = 0
+    BACKEND = ``
+    vf_close_state_quiet()
+    if (BUILT == 1) {
+        gui.listbox_set(W_LIST, list_new())
+        gui.set_text(W_PATH, ``)
+    }
+    vf_set_msg(`已连接——进入 Files 页自动加载`)
+    return 1
+}
+
+function vf_session_end() :
+{
+    // 断开：终结在途传输（连接已死，避免陈旧通道/半成品残留），复位 SFTP 子系统状态
+    try {
+        var list snap = tasks.tasks_snapshot()
+        for each (tsk in snap) {
+            var string st = to_string(dict_get(tsk, `state`))
+            if (st == `active` || st == `queued`) {
+                var string ty = to_string(dict_get(tsk, `type`))
+                if (ty == `download` || ty == `upload`) {
+                    var int tid = to_int(dict_get(tsk, `id`))
+                    hf.shfs_cancel(tid)
+                    s.sftp_cancel(tid)
+                }
+            }
+        }
+        s.sftp_close()
+    } catch (e) {
+        // 清理失败不致命（连接已死），继续复位视图态
+    }
+    CWD = ``
+    ENTRIES = list_new()
+    LOADED = 0
+    AUTOLOAD = 0
+    BACKEND = ``
+    vf_close_state_quiet()
+    if (BUILT == 1) {
+        gui.listbox_set(W_LIST, list_new())
+        gui.set_text(W_PATH, ``)
+        if (W_PREVIEW != 0) {
+            gui.destroy(W_PREVIEW)
+            W_PREVIEW = 0
+            W_PREVIEW_TEXT = 0
+            W_PREVIEW_CLOSE = 0
+        }
+    }
+    vf_set_msg(`会话结束`)
+    return 1
+}
+
+// 会话切换时的静默复位（不动焦点——on_show 统一管）
+function vf_close_state_quiet() :
+{
+    STATE = `browse`
+    PENDING_ACTION = ``
+    INPUT_ACTION = ``
+    RENAME_FROM = ``
+    if (BUILT == 1) {
+        gui.forget(W_CONFIRM)
+        gui.forget(W_INPUT)
+    }
+    return 1
+}
+
+// ==================== 测试钩子（离线 GUI 测试/E2E 用）====================
+
+// 直接种入目录内容（跳过网络——离线渲染/交互测试）
+function vf_test_seed(cwd, entries) :
+{
+    CWD = to_string(cwd)
+    ENTRIES = vf_sort_entries(entries)
+    LOADED = 1
+    AUTOLOAD = 0
+    vf_render_list()
+    return 1
+}
+
+// 强制后端（E2E shfs 路径：测试 sshd 有 sftp 子系统，无法真缺席——判定逻辑与 Shell 一致）
+function vf_test_force_backend(b) :
+{
+    BACKEND = to_string(b)
+    return 1
+}
+
+// 跳过连接判定（离线 mock GUI 测试：conn 未连接也允许走动作路径）
+function vf_test_set_net(flag) :
+{
+    VF_TEST_NET = to_int(flag)
+    return 1
+}
+
+function vf_test_reset() :
+{
+    CWD = ``
+    ENTRIES = list_new()
+    LOADED = 0
+    AUTOLOAD = 0
+    BACKEND = ``
+    MSG = ``
+    STATE = `browse`
+    PENDING_ACTION = ``
+    INPUT_ACTION = ``
+    RENAME_FROM = ``
+    dict_clear(FD_CTX)
+    XFER_IDS = list_new()
+    LAST_QUEUE = list_new()
+    LAST_LOCAL_DIR = ``
+    if (BUILT == 1) {
+        gui.listbox_set(W_LIST, list_new())
+        gui.listbox_set(W_XFER, list_new())
+        gui.set_text(W_PATH, ``)
+        gui.set_text(W_MSG, ``)
+        gui.forget(W_CONFIRM)
+        gui.forget(W_INPUT)
+    }
+    return 1
+}
+
+function vf_msg_get() :
+{
+    return MSG
+}
+
+function vf_state_get() :
+{
+    return STATE
+}
+
+// —— 句柄导出（进程内 tree/act 与 E2E 用；automation 亦可按 describe 名找）——
+function vf_h_path() :
+{
+    return W_PATH
+}
+
+function vf_h_list() :
+{
+    return W_LIST
+}
+
+function vf_h_queue() :
+{
+    return W_XFER
+}
+
+function vf_h_msg() :
+{
+    return W_MSG
+}
+
+function vf_h_up() :
+{
+    return W_BTN_UP
+}
+
+function vf_h_refresh() :
+{
+    return W_BTN_REFRESH
+}
+
+function vf_h_download() :
+{
+    return W_BTN_DL
+}
+
+function vf_h_upload() :
+{
+    return W_BTN_UL
+}
+
+function vf_h_mkdir() :
+{
+    return W_BTN_MKDIR
+}
+
+function vf_h_rename() :
+{
+    return W_BTN_RENAME
+}
+
+function vf_h_delete() :
+{
+    return W_BTN_DELETE
+}
+
+function vf_h_cancel() :
+{
+    return W_BTN_CANCEL
+}
+
+function vf_h_pause() :
+{
+    return W_BTN_PAUSE
+}
+
+function vf_h_verify() :
+{
+    return W_BTN_VERIFY
+}
+
+function vf_h_confirm() :
+{
+    return W_CONFIRM
+}
+
+function vf_h_confirm_yes() :
+{
+    return W_CONFIRM_YES
+}
+
+function vf_h_confirm_no() :
+{
+    return W_CONFIRM_NO
+}
+
+function vf_h_input() :
+{
+    return W_INPUT
+}
+
+function vf_h_input_entry() :
+{
+    return W_INPUT_ENTRY
+}
+
+function vf_h_input_ok() :
+{
+    return W_INPUT_OK
+}
+
+function vf_h_input_cancel() :
+{
+    return W_INPUT_CANCEL
+}
+
+function vf_h_preview() :
+{
+    return W_PREVIEW
+}
+
+function vf_h_preview_text() :
+{
+    return W_PREVIEW_TEXT
+}
+
+function vf_h_preview_close() :
+{
+    return W_PREVIEW_CLOSE
+}

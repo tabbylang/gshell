@@ -57,7 +57,7 @@ on_reserve_key(key,mods) // 全局保留键命中时路由到此；返回 1=已�
 **单窗口状态机**（ADR-4）：`gui.window(title, 1024, 680)` 一个窗口两副面孔：
 
 1. **登录页**（无参数启动）：已存别名 listbox（来自 config `servers`）+ 工具条（连接/新建/删除/直接输入 user@host 输入框）+ 状态行。连接成功 → 原地切主页；断开 → 回登录页（列表保留）。`myssh ubuntu` 式直连（CLI 别名/`user@host`/`-p/-i/-L/-R/-D/--config/-v` 参数继承 Shell config 模块）跳过登录页直接进主页。
-2. **主页**：`gui.tabs` 六页（Shell/Files/Tasks/Ports/Mirror/Command——页即 frame，各视图 build 进去），底部**状态栏**（连接态 + RTT（`[已连接] · Nms`，5s 自刷，继承 Shell）+ 活动任务数/速度 + 当前视图 hint 区）。
+2. **主页**：`gui.tabs` 六页（Shell/Files/Tasks/Ports/Mirror/Command——页即 frame，各视图 build 进去），底部**状态栏**（连接态 + RTT（`[已连接] · Nms`，5s 自刷，继承 Shell）+ 活动任务数/速度 + 当前视图 hint 区）。状态栏三件：`STATUS_LBL`（连接态+活动任务数/速度，速度经 `tasks.format_speed`）+ `HINT_LBL`（当前视图 hint，靠右）+ 焦点锚点；**pack 顺序锚点先占右端**——pack 切片按调用顺序，长文本标签会把后 pack 的控件挤成 0 宽（G4 实测挤爆锚点导致 `gui.focus` 抛错），溢出时裁状态标签（文本被裁不致命，控件 0 宽则焦点崩）。
 
 ```
 ┌ gshell — ubuntu ────────────────────────────────┐
@@ -89,6 +89,8 @@ on_reserve_key(key,mods) // 全局保留键命中时路由到此；返回 1=已�
 
 **实测补充：程序化「取消焦点」无通道**。`focus(窗口)` 实测不清空（`focus` 属性仍指向上一个被聚焦控件——与 gui 库文档「传窗口则清空焦点」的口径不符，已记语言维护方台账）；`focus(0)` 抛 unknown handle。影响：「无焦点→窗口 handler」只在窗口内**从未聚焦过任何可聚焦控件**时稳定成立；天线一旦聚焦无法退回无焦点态。落地方案：Esc 退出天线 = 焦点交给我方预置的**隐形焦点锚点**（一个常驻、近零尺寸、可聚焦的 button，`enabled` 但视觉隐藏于状态栏角落，Tab 顺序置末），它持有焦点时各键无控件消耗 → 照常落窗口 handler。各视图实现时统一走 `gui_bus` 的这一个锚点。
 
+**G4 实测修订（2026-12-11）**：锚点实装为 `·` 字形的可见小 button（真零宽不可行——0 宽控件被库拒焦）；`bus_focus_anchor` 以 try/catch 吞 focus 异常（停车失败不致命，视图切换不因状态栏溢出崩）。挤爆根因同节状态栏条目：hint 曾在 `STATUS_LBL` 与 `HINT_LBL` 双份展示，长 hint 填满状态栏把末位 pack 的锚点挤成 0 宽 → 每次切页 `gui.focus` 抛错（g4check 暴露，已修为 hint 单份 + 锚点先 pack）。
+
 **G2 实测修订（2026-12-10，`spikes/spike4_anchor_routing.tb`）**：锚点 button 的透传性逐键实测——打印字符/方向/Home/End/PgUp/PgDn/Delete/Backspace/F 键/Esc/Ctrl+字母/Alt+字母/Ctrl+Tab/Ctrl+PageUp 在无绑定时**确实照常落窗口 handler** ✓；但**空格与回车触发的是 button 自身的激活 click（且两者不可分辨）、Tab 直接移焦**——button 自身会消耗这三个键。另：文档「可获得焦点」清单里的 checkbox 实测 `gui_focus` 拒绝（运行时报错，不可编程聚焦）。结论修正：**锚点适合「不需要键盘输入」的视图停车**（G3+ 各页的输入框/列表聚焦态退出）；**终端页例外**——方案 A 主 textarea 直接当天线（[01](01-终端仿真层设计.md) §7「免天线」行），默认焦点就驻 textarea（打字/IME/粘贴/Enter/退格走 change diff，光标导航键走 select 位移解读，剩余键经其 key 绑定上送路由），锚点不参与 shell 页日常输入。
 
 **各页输入焦点默认**：Files/Tasks/Ports/Mirror/Command 各有常驻输入框/列表（焦点自然落控件）；Shell 页默认无焦点（按键全达），天线按需聚焦——[01](01-终端仿真层设计.md) §7。
@@ -96,7 +98,8 @@ on_reserve_key(key,mods) // 全局保留键命中时路由到此；返回 1=已�
 ## 6. 对话框与文件对话框纪律
 
 - `gui.dialog`（确认/输入收集/新建表单）：**对话框里不能再开对话框**（库抛错）——所有「对话框中再问一步」的流程（如 Mirror 的选目录 + diff + 应用）设计成**页内多态**（browse/input/confirm 三态，继承 Shell 视图三态惯例），跨页选择用 `gui.file_dialog`。
-- `gui.file_dialog` 异步（结果经 `file_dialog` 事件派发到窗口 handler，按请求 id 关联）：**同一父窗口同时只允许一个在途请求**——gui_bus 排队（串行发起）。
+- `gui.file_dialog` 异步（结果经 `file_dialog` 事件派发到窗口 handler，按请求 id 关联）：**同一父窗口同时只允许一个在途请求**——gui_bus 排队（串行发起，`bus_file_dialog(cb, kind, multiple, location)`，G3 实装）。视图不直接调 `gui.file_dialog`。
+- **file_dialog 结果无库级注入通道**（`inject_*` 只覆盖键鼠/拖放，docs/00 §4 N5）：gui_bus 队列带**测试注入模式**（`bus_fd_inject_mode(1)` + `bus_fd_inject({status, paths})`）——请求不打原生对话框，`after(1)` 异步派发预置应答（未预置 = cancel），id 关联/回调/排队语义与真对话框一致。G3 E2E「对话框注入」即此路径；offscreen 下不经它 Windows 会弹真 Win32 对话框挂住自动化。
 - 每个对话框入口控件用 `gui.describe(name:/hint:)` 命名（自动化依赖，§8）。
 
 ## 7. 主题、字体与 DPI

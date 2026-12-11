@@ -1,0 +1,691 @@
+// view_tasks.tb — Tasks 页（docs/03 §3，G4）：本地/远端统一任务注册表 GUI。
+//
+// 布局：工具条（终止/清理已完成/新建远端命令… + 计数标签）→ 面板区（msg/confirm/newcmd
+// 三态互换，单帧只显示其一——docs/02 §6 页内态纪律，gui.dialog 不用：阻塞式事件循环对
+// automation 不友好且不可嵌套）→ 主体（左任务 listbox 单选 + 右日志尾随 textarea 只读）。
+// 数据面：tasks_snapshot 每 render tick 重拉；行 = 文本拼接（listbox 无多列——N4）；
+// 行内容身份比对，变才 listbox_set（选择按任务 id 恢复，不按行号）。日志尾随 = 所选任务
+// tasks_log_tail(200) 全量重设 + 滚到底（内容变才写）。速度 = tasks_tick 快照（bus_tick 驱动）。
+// 终止：页内 confirm 态 → 按任务族派发（偏离 Shell「仅置 stop_flag」——快照 poll 实际不消费
+// stop_flag（只有 agent_client 扫 remote），照 Shell 原文做会出现「点了终止没反应」）：
+//   remote → tasks_request_stop（agent_poll 发 TASK_STOP，机制照 Shell）
+//   fwd    → 反查规则（fwd_rule_get 扫 task 字段）→ fwd_del_rule（关监听/cancel -R/task done）
+//   download/upload → shfs_get_transfer 认领 → shfs_cancel；否则 sftp_cancel（含排队件；
+//                     scp 任务两注册表都不认领时 sftp_cancel_queued 兜底置 cancelled）
+//   其余（shell/sync/…）→ tasks_request_stop 兜底
+// 清理已完成 = tasks_prune_done(100)（Shell r 键语义）；新建远端命令 = agent_task_start
+// （agent 未就绪按钮禁用 + tooltip 提示，G5 部署点亮）。r/F5 = 清理（on_reserve_key）。
+
+use gui
+use gui_bus
+use tasks
+use fwd
+use shfs
+use sftp
+use agent_client as ac
+
+var int PAGE = 0
+var int BUILT = 0
+var int LIST = 0
+var int LOG = 0
+var int LOG_HDR = 0
+var int CNT = 0
+var int BTN_KILL = 0
+var int BTN_PRUNE = 0
+var int BTN_NEWCMD = 0
+var int PANEL = 0               // 三态互换容器（MSGF/CONFIRMF/NEWCMDF 单帧只显示其一）
+var int MSGF = 0
+var int CONFIRMF = 0
+var int NEWCMDF = 0
+var int MSG = 0
+var int CONFIRM_LBL = 0
+var int BTN_YES = 0
+var int BTN_NO = 0
+var int NEWCMD_ENTRY = 0
+var int BTN_NEWCMD_RUN = 0
+var string VIEW = `browse`      // browse | confirm | newcmd
+var int SEL_ID = -1             // 所选任务 id（按 id 恢复选择，防重建列表丢焦）
+var int PENDING_ID = -1         // confirm 态待终止任务 id
+var list LAST_ROWS = list_new() // 行身份比对基线
+var string LAST_LOG = `\x00`    // 日志身份比对基线（\x00 = 尚未渲染）
+var string LAST_CNT = `\x00`
+var int LAST_AGENT_READY = -1
+var int LAST_LOG_ID = -1
+var dict __TK_NF_SRC = dict_new()
+
+// ==================== 纯函数（行格式，离线可测）====================
+
+// tk_type_disp：注册 type → 中文短标签（Shell view_tasks 同映射）
+function tk_type_disp(ty) :
+{
+    var string t = to_string(ty)
+    if (t == `download` or t == `sftp_get`) {
+        return `下载`
+    }
+    if (t == `upload` or t == `sftp_put`) {
+        return `上传`
+    }
+    if (t == `remote`) {
+        return `远端`
+    }
+    if (t == `fwd`) {
+        return `转发`
+    }
+    if (t == `sync`) {
+        return `同步`
+    }
+    if (t == `shell`) {
+        return `会话`
+    }
+    return t
+}
+
+// tk_state_disp：注册 state → 中文短标签
+function tk_state_disp(st) :
+{
+    var string s = to_string(st)
+    if (s == `active`) {
+        return `活动`
+    }
+    if (s == `queued`) {
+        return `排队`
+    }
+    if (s == `done`) {
+        return `完成`
+    }
+    if (s == `error`) {
+        return `错误`
+    }
+    if (s == `cancelled`) {
+        return `取消`
+    }
+    return s
+}
+
+// tk_is_active：活动/排队 → 1（未终结，可显示速度、可终止）
+function tk_is_active(state) :
+{
+    var string s = to_string(state)
+    if (s == `active` or s == `queued`) {
+        return 1
+    }
+    return 0
+}
+
+// tk_progress：进度段文本（活动且有总量→「N% 已传/总量」；错误→「（error）」；
+//   无总量有字节→「（已传）」；否则空——标题独立成段，与 Shell 偏离④同规则）
+function tk_progress(tsk) :
+{
+    var string state = to_string(dict_get(tsk, `state`))
+    var int total = to_int(dict_get(tsk, `total`))
+    var int bytes = to_int(dict_get(tsk, `bytes`))
+    var string err = to_string(dict_get(tsk, `error`))
+    if (tk_is_active(state) == 1 and total > 0) {
+        var int pct = bytes * 100 / total
+        return to_string(pct) + `% ` + tasks.format_bytes(bytes) + `/` + tasks.format_bytes(total)
+    }
+    if (state == `error` and err != ``) {
+        return `（` + err + `）`
+    }
+    if (total <= 0 and bytes > 0) {
+        return `（` + tasks.format_bytes(bytes) + `）`
+    }
+    return ``
+}
+
+// tk_speed：速度段文本（仅活动且已产快照）
+function tk_speed(tsk) :
+{
+    var string state = to_string(dict_get(tsk, `state`))
+    if (tk_is_active(state) == 1 and to_int(dict_get(tsk, `has_speed`)) == 1) {
+        return tasks.format_speed(to_int(dict_get(tsk, `speed_bps`)))
+    }
+    return ``
+}
+
+// tk_task_line：一条任务 → listbox 行（#id 类型 状态 进度 速度 标题；空格分隔，无对齐填充——
+//   GUI 比例字体下 pad 无意义，列感靠分隔符）
+function tk_task_line(tsk) :
+{
+    var string s = `#` + to_string(dict_get(tsk, `id`))
+    s = s + `  ` + tk_type_disp(to_string(dict_get(tsk, `type`)))
+    s = s + `  ` + tk_state_disp(to_string(dict_get(tsk, `state`)))
+    var string prog = tk_progress(tsk)
+    if (prog != ``) {
+        s = s + `  ` + prog
+    }
+    var string sp = tk_speed(tsk)
+    if (sp != ``) {
+        s = s + `  ` + sp
+    }
+    s = s + `  ` + to_string(dict_get(tsk, `title`))
+    return s
+}
+
+// tk_rows_eq：行列表身份比对（listbox_set 只在内容变时调用）
+function tk_rows_eq(list a, list b) :
+{
+    if (list_size(a) != list_size(b)) {
+        return 0
+    }
+    var int i = 0
+    while (i < list_size(a)) {
+        if (to_string(list_get(a, i)) != to_string(list_get(b, i))) {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// tk_counts：快照统计 → [活动数, 完成数]
+function tk_counts(list snap) :
+{
+    var int na = 0
+    var int nd = 0
+    var int i = 0
+    while (i < list_size(snap)) {
+        var dict tsk = list_get(snap, i)
+        if (tk_is_active(to_string(dict_get(tsk, `state`))) == 1) {
+            na = na + 1
+        } else {
+            nd = nd + 1
+        }
+        i = i + 1
+    }
+    var list out = list_new()
+    list_push(out, na)
+    list_push(out, nd)
+    return out
+}
+
+// ==================== 装配（统一协议）====================
+
+function tk_build(page_frame) :
+{
+    PAGE = page_frame
+    if (BUILT == 1) {
+        return PAGE
+    }
+    // 工具条
+    var int bar = gui.frame(PAGE)
+    gui.pack(bar, side: `top`, fill: `x`, padx: 8, pady: 6)
+    BTN_KILL = gui.button(bar, `终止`, command: `tk_open_kill`)
+    gui.describe(BTN_KILL, name: `tasks kill`, hint: `终止所选任务（页内确认；按任务族派发取消）`)
+    gui.pack(BTN_KILL, side: `left`)
+    BTN_PRUNE = gui.button(bar, `清理已完成`, command: `tk_do_prune`)
+    gui.describe(BTN_PRUNE, name: `tasks prune`, hint: `tasks_prune_done(100)：清理超额历史（r/F5 等价）`)
+    gui.pack(BTN_PRUNE, side: `left`, padx: 8)
+    BTN_NEWCMD = gui.button(bar, `新建远端命令…`, command: `tk_open_newcmd`)
+    gui.describe(BTN_NEWCMD, name: `tasks newcmd`, hint: `经 agent 后台执行完整命令行（需 agent 就绪，G5 部署）`)
+    gui.pack(BTN_NEWCMD, side: `left`)
+    CNT = gui.label(bar, `任务（0 活动 / 0 完成）`)
+    gui.describe(CNT, name: `tasks count`)
+    gui.pack(CNT, side: `right`)
+    // 三态面板（msg / confirm / newcmd——单帧只显示其一）
+    PANEL = gui.frame(PAGE)
+    gui.pack(PANEL, side: `top`, fill: `x`, padx: 8)
+    MSGF = gui.frame(PANEL)
+    MSG = gui.label(MSGF, ``)
+    gui.describe(MSG, name: `tasks msg`)
+    gui.pack(MSG, side: `left`, pady: 2)
+    CONFIRMF = gui.frame(PANEL)
+    CONFIRM_LBL = gui.label(CONFIRMF, ``)
+    gui.describe(CONFIRM_LBL, name: `tasks kill text`)
+    gui.pack(CONFIRM_LBL, side: `left`, pady: 2)
+    BTN_YES = gui.button(CONFIRMF, `确认终止`, command: `tk_kill_yes`)
+    gui.describe(BTN_YES, name: `tasks kill confirm`)
+    gui.pack(BTN_YES, side: `left`, padx: 8)
+    BTN_NO = gui.button(CONFIRMF, `取消`, command: `tk_kill_no`)
+    gui.describe(BTN_NO, name: `tasks kill cancel`)
+    gui.pack(BTN_NO, side: `left`)
+    NEWCMDF = gui.frame(PANEL)
+    gui.pack(gui.label(NEWCMDF, `新建远端命令（完整命令行，经 agent 后台执行）：`), side: `left`, pady: 2)
+    NEWCMD_ENTRY = gui.entry(NEWCMDF, text: ``, width: 36, placeholder: `如 sleep 30 && echo done`, command: `tk_newcmd_run`)
+    gui.describe(NEWCMD_ENTRY, name: `tasks newcmd input`)
+    gui.pack(NEWCMD_ENTRY, side: `left`, padx: 8)
+    BTN_NEWCMD_RUN = gui.button(NEWCMDF, `执行`, command: `tk_newcmd_run`)
+    gui.describe(BTN_NEWCMD_RUN, name: `tasks newcmd run`)
+    gui.pack(BTN_NEWCMD_RUN, side: `left`)
+    var int btn_newcmd_cancel = gui.button(NEWCMDF, `取消`, command: `tk_newcmd_cancel`)
+    gui.describe(btn_newcmd_cancel, name: `tasks newcmd cancel`)
+    gui.pack(btn_newcmd_cancel, side: `left`, padx: 8)
+    // 主体：左任务列表 + 右日志尾随
+    var int body = gui.frame(PAGE)
+    gui.pack(body, side: `top`, fill: `both`, expand: true, padx: 8, pady: 4)
+    LIST = gui.listbox(body, items: list_new(), height: 18, width: 52, selectmode: `single`, on_submit: `tk_on_submit`)
+    gui.describe(LIST, name: `tasks list`, hint: `任务注册表快照（#id 类型 状态 进度 速度 标题）；选中即右侧日志尾随`)
+    gui.on(LIST, `change`, `tk_on_list_change`)
+    gui.pack(LIST, side: `left`, fill: `both`, expand: true)
+    var int right = gui.frame(body)
+    gui.pack(right, side: `left`, fill: `both`, expand: true, padx: 8)
+    LOG_HDR = gui.label(right, `日志尾随`)
+    gui.describe(LOG_HDR, name: `tasks log header`)
+    gui.pack(LOG_HDR, side: `top`, fill: `x`)
+    LOG = gui.textarea(right, text: ``, width: 56, height: 18, wrap: `word`, readonly: true)
+    gui.describe(LOG, name: `tasks log`, hint: `所选任务环形日志（最近 200 行，自动尾随，只读可复制）`)
+    gui.pack(LOG, side: `top`, fill: `both`, expand: true)
+    BUILT = 1
+    tk_show_panel(`browse`)
+    tk_refresh()
+    return PAGE
+}
+
+// 测试/装配用句柄
+function tk_h_list() :
+{
+    return LIST
+}
+
+function tk_h_log() :
+{
+    return LOG
+}
+
+function tk_h_log_hdr() :
+{
+    return LOG_HDR
+}
+
+function tk_h_kill() :
+{
+    return BTN_KILL
+}
+
+function tk_h_prune() :
+{
+    return BTN_PRUNE
+}
+
+function tk_h_newcmd() :
+{
+    return BTN_NEWCMD
+}
+
+function tk_h_msg() :
+{
+    return MSG
+}
+
+function tk_h_confirm_lbl() :
+{
+    return CONFIRM_LBL
+}
+
+function tk_h_yes() :
+{
+    return BTN_YES
+}
+
+function tk_h_cnt() :
+{
+    return CNT
+}
+
+function tk_h_newcmd_entry() :
+{
+    return NEWCMD_ENTRY
+}
+
+function tk_sel_id() :
+{
+    return SEL_ID
+}
+
+// ==================== 三态面板 ====================
+
+function tk_show_panel(string which) :
+{
+    gui.forget(MSGF)
+    gui.forget(CONFIRMF)
+    gui.forget(NEWCMDF)
+    VIEW = which
+    if (which == `confirm`) {
+        gui.pack(CONFIRMF, side: `left`, fill: `x`)
+        return 1
+    }
+    if (which == `newcmd`) {
+        gui.pack(NEWCMDF, side: `left`, fill: `x`)
+        return 1
+    }
+    gui.pack(MSGF, side: `left`, fill: `x`)
+    return 1
+}
+
+function tk_msg(string s) :
+{
+    gui.set_text(MSG, s)
+    tk_show_panel(`browse`)
+    return 1
+}
+
+// ==================== 刷新（bus render tick 40ms，仅本页活动时）====================
+
+function tk_refresh() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    var list snap = tasks.tasks_snapshot()
+    // 行列表（身份比对，变才重建）
+    var list rows = list_new()
+    var int i = 0
+    while (i < list_size(snap)) {
+        list_push(rows, tk_task_line(list_get(snap, i)))
+        i = i + 1
+    }
+    if (tk_rows_eq(rows, LAST_ROWS) == 0) {
+        gui.listbox_set(LIST, rows)
+        LAST_ROWS = rows
+        // 选择恢复：按 SEL_ID 找回行号；无选中且非空 → 选首行（进页即有日志尾随）
+        var int selrow = -1
+        var int j = 0
+        while (j < list_size(snap)) {
+            if (to_int(dict_get(list_get(snap, j), `id`)) == SEL_ID) {
+                selrow = j
+            }
+            j = j + 1
+        }
+        if (selrow < 0 and list_size(snap) > 0) {
+            selrow = 0
+            SEL_ID = to_int(dict_get(list_get(snap, 0), `id`))
+        }
+        if (selrow < 0) {
+            SEL_ID = -1
+        } else {
+            gui.listbox_select(LIST, selrow, true)
+        }
+    }
+    // 计数标签
+    var list counts = tk_counts(snap)
+    var string cnt = `任务（` + to_string(list_get(counts, 0)) + ` 活动 / ` + to_string(list_get(counts, 1)) + ` 完成）`
+    if (cnt != LAST_CNT) {
+        gui.set_text(CNT, cnt)
+        LAST_CNT = cnt
+    }
+    // 新建远端命令按钮：agent 就绪才启用（G5 部署点亮；缺席 = 禁用 + tooltip 提示）
+    var any ast = ac.agent_state()
+    var int ready = to_int(dict_get(ast, `ready`))
+    if (ready != LAST_AGENT_READY) {
+        LAST_AGENT_READY = ready
+        if (ready == 1) {
+            gui.config(BTN_NEWCMD, `enabled`, true)
+            gui.config(BTN_NEWCMD, `tooltip`, `经 agent 后台执行完整命令行`)
+        } else {
+            gui.config(BTN_NEWCMD, `enabled`, false)
+            gui.config(BTN_NEWCMD, `tooltip`, `agent 未就绪——部署后启用（G5 一键部署）`)
+        }
+    }
+    // 日志尾随（所选任务，内容变才重设 + 滚到底）
+    tk_refresh_log()
+    return 1
+}
+
+function tk_refresh_log() :
+{
+    if (SEL_ID < 0) {
+        if (LAST_LOG_ID != -1 or LAST_LOG != ``) {
+            gui.set_text(LOG, ``)
+            gui.set_text(LOG_HDR, `日志尾随`)
+            LAST_LOG = ``
+            LAST_LOG_ID = -1
+        }
+        return 0
+    }
+    var list tail = tasks.tasks_log_tail(SEL_ID, 200)
+    var string txt = ``
+    var int i = 0
+    while (i < list_size(tail)) {
+        if (i > 0) {
+            txt = txt + `\n`
+        }
+        txt = txt + to_string(list_get(tail, i))
+        i = i + 1
+    }
+    if (txt != LAST_LOG or SEL_ID != LAST_LOG_ID) {
+        gui.set_text(LOG, txt)
+        gui.text_see(LOG, -1)
+        LAST_LOG = txt
+        LAST_LOG_ID = SEL_ID
+        var any tv = tasks.tasks_get(SEL_ID)
+        var string hdr = `日志尾随 — 任务 #` + to_string(SEL_ID)
+        if (type_of(tv) != `notfound`) {
+            hdr = hdr + `（` + tk_type_disp(to_string(dict_get(tv, `type`))) + ` ` + to_string(dict_get(tv, `title`)) + `）`
+        }
+        gui.set_text(LOG_HDR, hdr + `，最近 ` + to_string(list_size(tail)) + ` 行`)
+    }
+    return 1
+}
+
+// ==================== 协议：显隐 / 键 ====================
+
+function tk_on_show() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    gui.focus(LIST)
+    gui_bus.bus_set_hint(`选中即日志尾随 · 终止/清理/新建远端命令=工具条 · r/F5 清理历史`)
+    tk_refresh()
+    return 1
+}
+
+function tk_on_hide() :
+{
+    // 离开本页：焦点交焦点锚点（取消焦点无通道——G0 实测 / ADR-5）
+    gui_bus.bus_focus_anchor()
+    return 1
+}
+
+function tk_on_reserve_key(key, mods) :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    var string k = str_lower(to_string(key))
+    var int m = to_int(mods)
+    // r / F5 → 清理历史（Shell tasks tab 键位语义；输入框聚焦时字符被控件吃掉不会到这）
+    if ((k == `r` and bit_and(m, 64) == 0 and bit_and(m, 256) == 0) or k == `f5`) {
+        tk_do_prune(null)
+        return 1
+    }
+    if (k == `k` and bit_and(m, 64) == 0 and bit_and(m, 256) == 0 and VIEW == `browse`) {
+        tk_open_kill(null)
+        return 1
+    }
+    // confirm 态键盘等价（y/n——真按钮仍在，automation 走按钮）
+    if (VIEW == `confirm`) {
+        if (k == `y`) {
+            tk_kill_yes(null)
+            return 1
+        }
+        if (k == `n` or k == `escape`) {
+            tk_kill_no(null)
+            return 1
+        }
+    }
+    return 0
+}
+
+// ==================== 列表事件 ====================
+
+function tk_on_list_change(ev) :
+{
+    var int rowno = to_int(dict_get(ev, `arg`))
+    tk_select_row(rowno)
+    return 1
+}
+
+// 双击/回车 = 打开所选任务日志全屏？GUI 右半区常态尾随（docs/03 §3），双击仅重取
+function tk_on_submit(ev) :
+{
+    var int rowno = to_int(dict_get(ev, `arg`))
+    tk_select_row(rowno)
+    LAST_LOG = `\x00`        // 强制下次 refresh 重设日志（即时反馈）
+    tk_refresh_log()
+    return 1
+}
+
+function tk_select_row(int rowno) :
+{
+    var list snap = tasks.tasks_snapshot()
+    if (rowno < 0 or rowno >= list_size(snap)) {
+        return 0
+    }
+    SEL_ID = to_int(dict_get(list_get(snap, rowno), `id`))
+    LAST_LOG = `\x00`
+    tk_refresh_log()
+    return 1
+}
+
+// ==================== 动作 ====================
+
+function tk_selected_task() :
+{
+    if (SEL_ID < 0) {
+        return dict_get(__TK_NF_SRC, `__tk_missing__`)
+    }
+    return tasks.tasks_get(SEL_ID)
+}
+
+function tk_open_kill(ev) :
+{
+    var any tsk = tk_selected_task()
+    if (type_of(tsk) == `notfound`) {
+        tk_msg(`无任务可终止（先在列表选择）`)
+        return 0
+    }
+    var int id = to_int(dict_get(tsk, `id`))
+    var string st = to_string(dict_get(tsk, `state`))
+    if (tk_is_active(st) != 1) {
+        tk_msg(`任务 #` + to_string(id) + ` 已结束（` + tk_state_disp(st) + `）`)
+        return 0
+    }
+    PENDING_ID = id
+    gui.set_text(CONFIRM_LBL, `终止任务 #` + to_string(id) + `（` + tk_type_disp(to_string(dict_get(tsk, `type`))) + ` ` + to_string(dict_get(tsk, `title`)) + `）？`)
+    tk_show_panel(`confirm`)
+    return 1
+}
+
+function tk_kill_yes(ev) :
+{
+    var int id = PENDING_ID
+    PENDING_ID = -1
+    tk_show_panel(`browse`)
+    if (id < 0) {
+        return 0
+    }
+    var any tv = tasks.tasks_get(id)
+    var string ty = ``
+    if (type_of(tv) != `notfound`) {
+        ty = to_string(dict_get(tv, `type`))
+    }
+    gui.set_text(MSG, tk_kill_exec(id, ty))
+    LAST_ROWS = list_new()      // 强制下次 refresh 重建行（状态已变）
+    tk_refresh()
+    return 1
+}
+
+function tk_kill_no(ev) :
+{
+    PENDING_ID = -1
+    tk_msg(`已取消`)
+    return 1
+}
+
+// tk_kill_exec：终止按任务族派发（头注「终止」段——stop_flag 只有 agent_client 消费，
+//   传输/转发走各自取消 API 才真正生效；返回消息文本）
+function tk_kill_exec(int id, string ty) :
+{
+    if (ty == `remote`) {
+        tasks.tasks_request_stop(id)
+        return `已请求终止任务 #` + to_string(id) + `（agent 将发 TASK_STOP）`
+    }
+    if (ty == `fwd`) {
+        var int rid = tk_find_rule_by_task(id)
+        if (rid >= 0) {
+            fwd.fwd_del_rule(rid)
+            return `已删除转发规则 #` + to_string(rid) + `（任务 #` + to_string(id) + ` 随之结束）`
+        }
+        tasks.tasks_request_stop(id)
+        return `任务 #` + to_string(id) + ` 无对应转发规则，已置停止标志`
+    }
+    if (ty == `download` or ty == `upload`) {
+        var any sv = shfs.shfs_get_transfer(id)
+        if (type_of(sv) != `notfound`) {
+            shfs.shfs_cancel(id)
+            return `已取消传输 #` + to_string(id) + `（shfs 兜底通道）`
+        }
+        sftp.sftp_cancel(id)
+        return `已取消传输 #` + to_string(id) + `（sftp 流水线，半成品已清理）`
+    }
+    tasks.tasks_request_stop(id)
+    return `已请求终止任务 #` + to_string(id)
+}
+
+// tk_find_rule_by_task：任务 id → 转发规则 id（扫 fwd_rule_get，规则 id 单调、上限 64 条在案，
+//   扫描窗口 4096 覆盖增删多次的 id 空间；仅终止点击时执行，非热路径）
+function tk_find_rule_by_task(int task_id) :
+{
+    var int rid = 1
+    while (rid < 4096) {
+        var any rv = fwd.fwd_rule_get(rid)
+        if (type_of(rv) != `notfound`) {
+            if (to_int(dict_get(rv, `task`)) == task_id) {
+                return rid
+            }
+        }
+        rid = rid + 1
+    }
+    return -1
+}
+
+function tk_do_prune(ev) :
+{
+    var int rm = tasks.tasks_prune_done(100)
+    if (rm > 0) {
+        tk_msg(`已刷新（清理 ` + to_string(rm) + ` 条历史）`)
+    } else {
+        tk_msg(`已刷新`)
+    }
+    LAST_ROWS = list_new()
+    tk_refresh()
+    return 1
+}
+
+function tk_open_newcmd(ev) :
+{
+    var any ast = ac.agent_state()
+    if (to_int(dict_get(ast, `ready`)) != 1) {
+        tk_msg(`agent 未就绪，无法新建远端命令（部署入口 = G5 Mirror 页）`)
+        return 0
+    }
+    gui.set_text(NEWCMD_ENTRY, ``)
+    tk_show_panel(`newcmd`)
+    gui.focus(NEWCMD_ENTRY)
+    return 1
+}
+
+function tk_newcmd_run(ev) :
+{
+    var string buf = str_trim(gui.text(NEWCMD_ENTRY))
+    if (buf == ``) {
+        tk_msg(`空命令，已取消`)
+        return 0
+    }
+    var int tid = ac.agent_task_start(buf, list_new())
+    if (tid < 0) {
+        tk_msg(`启动失败（agent 未就绪？）`)
+        return 0
+    }
+    tk_msg(`已启动远端命令 #` + to_string(tid))
+    LAST_ROWS = list_new()
+    tk_refresh()
+    return 1
+}
+
+function tk_newcmd_cancel(ev) :
+{
+    tk_msg(`已取消输入`)
+    return 1
+}

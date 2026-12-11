@@ -17,6 +17,12 @@
 //   自检：      vm main.tb selfcheck      （G0 回归：六 tab/状态栏/注册表/tick + 快照）
 //   E2E：       SDL_VIDEO_DRIVER=offscreen vm main.tb e2e <host> <port> <user> <password> [-w]
 //              （真机本地 sshd（127.0.0.1:2222，红线）；golden 见 testcase/g2_golden/）
+//   G3 E2E：    SDL_VIDEO_DRIVER=offscreen vm main.tb e2efiles <host> <port> <user> <password> [-w]
+//              （真机 sshd：Files 浏览/多选下载/100MB 哈希对拍/shfs 兜底；golden 见 testcase/g3_golden/）
+//   G4 离线：   SDL_VIDEO_DRIVER=offscreen vm main.tb g4check   （Tasks/Ports 全 GUI 流程，无 sshd）
+//   G4 E2E：    SDL_VIDEO_DRIVER=offscreen vm main.tb e2eg4 <host> <port> <user> <pw|私钥路径> [-w]
+//              （真机 sshd：-L/-D/-R/≥10 并发 + Tasks 联动；golden 见 testcase/g4_golden/；
+//               第 4 参为存在的文件路径时按 identity 私钥直连——临时测试密钥惯例）
 //   直连：      vm main.tb user@host -p 2222 -i keyfile --config path …（Shell config 快照）
 
 use gui
@@ -24,7 +30,12 @@ use gui_bus
 use config
 use connmgr
 use view_shell
+use view_files
+use view_tasks
+use view_ports
 use tasks
+use fwd
+use shfs
 use vt
 use ssh_conn as conn
 
@@ -46,6 +57,8 @@ var int FAIL = 0
 var list ARGS = list_new()
 var string MODE_ARG = ``
 var dict CLI = dict_new()
+var int G4_SRV = 0                      // e2eg4：进程内 -R 回环 HTTP echo 服务开关（emit 任务）
+var dict __G4_NF_SRC = dict_new()
 
 // ==================== 小工具 ====================
 
@@ -81,14 +94,16 @@ function build_status_bar() :
 {
     var int bar = gui.frame(W)
     gui.pack(bar, side: `bottom`, fill: `x`)
-    STATUS_LBL = gui.label(bar, `● 未连接`)
-    gui.pack(STATUS_LBL, side: `left`, padx: 8, pady: 4)
-    HINT_LBL = gui.label(bar, ``)
-    gui.pack(HINT_LBL, side: `left`, padx: 8)
+    // pack 切分顺序 = 调用顺序：锚点先占右端（永不被长标签挤成 0 宽——G4 实测教训），
+    // hint 靠右（docs/02 §4 状态栏右侧），状态标签最后占左（溢出时被裁的是文本不是控件）
     // 焦点锚点（docs/02 §5/ADR-5；行为实测 spike4——shell 页不用它驻焦，见头注）
     ANCHOR = gui.button(bar, `·`, command: ``)
     gui.describe(ANCHOR, name: `focus-anchor`, hint: `各视图统一焦点停靠点（取消焦点无通道的落地）`)
     gui.pack(ANCHOR, side: `right`, padx: 2)
+    HINT_LBL = gui.label(bar, ``)
+    gui.pack(HINT_LBL, side: `right`, padx: 8)
+    STATUS_LBL = gui.label(bar, `● 未连接`)
+    gui.pack(STATUS_LBL, side: `left`, padx: 8, pady: 4)
 }
 
 function build_main_page() :
@@ -113,8 +128,14 @@ function build_main_page() :
         var int p = gui.tab_add(TABS, to_string(list_get(titles, i)))
         if (i == 0) {
             view_shell.vs_build(p)
+        } else if (i == 1) {
+            view_files.vf_build(p)
+        } else if (i == 2) {
+            view_tasks.tk_build(p)
+        } else if (i == 3) {
+            view_ports.vp_build(p)
         } else {
-            gui.pack(gui.label(p, to_string(list_get(titles, i)) + ` — 占位（G3-G5）`), pady: 16)
+            gui.pack(gui.label(p, to_string(list_get(titles, i)) + ` — 占位（G5）`), pady: 16)
         }
         i = i + 1
     }
@@ -180,11 +201,16 @@ function on_connect_done(res) :
         tasks.tasks_init()
         TASKS_INITED = 1
     }
+    // LAST_CFG 回填（登录页/CLI 两路统一的 cfg 拷贝——标题标签、重连、forwards 注入都读它；
+    // 登录页路径此前 LAST_CFG 为空 → 标题 `notfound@notfound`、重连菜单无效，G4 修）
+    LAST_CFG = gui_bus.bus_connect_cfg_copy()
     var list grid = compute_grid()
     view_shell.vs_vt_init(to_int(list_get(grid, 0)), to_int(list_get(grid, 1)))
     var string label = to_string(dict_get(LAST_CFG, `user`)) + `@` + to_string(dict_get(LAST_CFG, `host`))
     view_shell.vs_session_start(label)
+    view_files.vf_session_start()
     gui.set_title(W, `gshell — ` + label)
+    main_apply_forwards()
     show_page(1)
     gui_bus.bus_set_active_view(`view_shell`)   // → on_show（焦点落终端面 = 方案 A 输入面）
     return 1
@@ -193,6 +219,11 @@ function on_connect_done(res) :
 function on_session_end(reason) :
 {
     // 会话结束（断开/远端 shell 退出）→ 回登录页（列表保留）——docs/02 §4
+    // Files 页收尾先于连接关闭：取消在途传输 + 关 SFTP 子系统（协议消息需连接存活）。
+    view_files.vf_session_end()
+    // 转发全关（Shell main_cleanup 语义）：-R cancel-tcpip-forward 需连接存活，故先于 conn_close；
+    // 本地监听 socket 一并释放（否则重连后旧规则占着端口、桥已死）。
+    fwd.fwd_shutdown()
     if (conn.conn_is_connected() == 1) {
         conn.conn_close()
     }
@@ -219,6 +250,31 @@ function main_reconnect(ev) :
         gui_bus.bus_connect_async(LAST_CFG)
     }
     return 1
+}
+
+// 消费 LAST_CFG.forwards：逐条 fwd_add_rule（连接成功后调用——docs/03 §4「规则来源 = CLI/config
+// 继承，连接成功后注入」，Shell main_apply_forwards 同语义）；失败状态栏标注，不致命。
+function main_apply_forwards() :
+{
+    var any fl = dict_get(LAST_CFG, `forwards`)
+    if (type_of(fl) != `list`) {
+        return 0
+    }
+    var int n = list_size(fl)
+    var int i = 0
+    var int failed = 0
+    while (i < n) {
+        var dict f = list_get(fl, i)
+        var any rid = fwd.fwd_add_rule(dict_get(f, `type`), dict_get(f, `spec`))
+        if (type_of(rid) == `notfound`) {
+            failed = failed + 1
+        }
+        i = i + 1
+    }
+    if (failed > 0) {
+        gui_bus.bus_set_hint(to_string(failed) + ` 条转发规则建立失败（见 Ports 页）`)
+    }
+    return n
 }
 
 // ==================== 菜单栏（docs/02 §4；一层下拉，无自定义快捷键）====================
@@ -378,6 +434,13 @@ function main_apply_resize() :
     return 1
 }
 
+function main_on_file_dialog(ev) :
+{
+    // 原生文件对话框结果 → gui_bus 串行队列（按请求 id 关联回调发起视图——docs/02 §6）
+    gui_bus.bus_on_file_dialog(ev)
+    return 1
+}
+
 // ==================== 自检（G0 回归）====================
 
 function run_selfcheck() :
@@ -415,6 +478,9 @@ function run_selfcheck() :
     ck(`状态栏文本由 bus 组装`, to_string(gui.text(STATUS_LBL)) == gui_bus.bus_status_text())
     ck(`焦点锚点在册`, ANCHOR != 0)
     ck(`view_shell 真注册且当前活跃`, gui_bus.bus_active_view() == `view_shell`)
+    ck(`view_files 真构建（列表/队列在册）`, view_files.vf_h_list() != 0 and view_files.vf_h_queue() != 0)
+    ck(`view_tasks 真构建（任务列表在册）`, view_tasks.tk_h_list() != 0)
+    ck(`view_ports 真构建（规则列表在册）`, view_ports.vp_h_list() != 0)
     var stream png = gui.snapshot(W)
     ck(`snapshot 出 PNG`, stream_size(png) > 100 and stream_get(png, 1) == 80 and stream_get(png, 2) == 78 and stream_get(png, 3) == 71)
     file_write_stream(`spikes/out/gshell_g0.png`, png)
@@ -470,6 +536,26 @@ function e2e_enter() :
     return 1
 }
 
+// e2e_login：E2E 登录共用件——pass 为存在的文件路径 → identity 私钥直连（临时测试密钥惯例，
+// docs/00 §8「专建测试用户与临时密钥」；登录页 identity 表单 = G6，此路径不经 connmgr GUI）；
+// 否则走登录页 GUI（直输 user@host[:port] + 口令 → 连接按钮，automation act 同路径）。
+function e2e_login(string user, string host, int port, string pass) :
+{
+    if (pass != `` and file_exists(pass) == 1) {
+        var dict cfg = dict_new()
+        dict_set(cfg, `host`, host)
+        dict_set(cfg, `port`, port)
+        dict_set(cfg, `user`, user)
+        dict_set(cfg, `identity`, pass)
+        gui_bus.bus_connect_async(cfg)
+        return 1
+    }
+    gui.act(connmgr.cm_h_entry(), `set_text`, user + `@` + host + `:` + to_string(port))
+    gui.act(connmgr.cm_h_pw(), `set_text`, pass)
+    gui.act(connmgr.cm_h_connect(), `click`)
+    return 1
+}
+
 function run_e2e() :
 {
     var string host = `127.0.0.1`
@@ -497,10 +583,9 @@ function run_e2e() :
     dir_create(`testcase/g2_golden`)
     print(`== G2 E2E（真机 sshd ` + host + `:` + to_string(port) + `）==`)
     ck(`启动在登录页`, MODE == 0)
-    // 登录：直输 user@host[:port] + 口令 → 连接按钮（automation 同路径 act）
-    gui.act(connmgr.cm_h_entry(), `set_text`, user + `@` + host + `:` + to_string(port))
-    gui.act(connmgr.cm_h_pw(), `set_text`, pass)
-    gui.act(connmgr.cm_h_connect(), `click`)
+    // 登录：直输 user@host[:port] + 口令 → 连接按钮（automation 同路径 act）；
+    // 第 4 参为存在的文件路径时按 identity 私钥直连（e2e_login 共用件）
+    e2e_login(user, host, port, pass)
     ck(`act 连接 → 进主页`, e2e_wait(cond_of(`main`), 30))
     // 等远端 shell prompt 就绪（避免首条命令与登录 motd/prompt 渲染竞态）
     e2e_wait(cond_has(`contains`, `$`), 15)
@@ -565,10 +650,10 @@ function run_e2e() :
     e2e_type(`echo G2HTOP$((4*5))`)
     e2e_enter()
     ck(`htop q 退出回 shell（G2HTOP20）`, e2e_wait(cond_has(`contains`, `G2HTOP20`), 10))
-    // 断开 → 登录页 → 重连全流程
+    // 断开 → 登录页 → 重连全流程（重连走 e2e_login：口令模式点 connmgr 按钮，identity 模式直连）
     main_disconnect(null)
     ck(`断开 → 回登录页（列表保留）`, e2e_wait(cond_of(`login`), 10))
-    gui.act(connmgr.cm_h_connect(), `click`)
+    e2e_login(user, host, port, pass)
     ck(`重连成功`, e2e_wait(cond_of(`main`), 40))
     e2e_type(`echo G2RE$((7*8))`)
     e2e_enter()
@@ -580,6 +665,856 @@ function run_e2e() :
     gui.quit()
 }
 
+// ==================== G3 验收：真机 E2E（Files 页全链路）====================
+// e2efiles：真机本地 sshd（红线 127.0.0.1:2222）——懒连接进页/浏览/双击进出/act 多选 →
+//   下载（对话框注入——N5 无库级注入通道，走 gui_bus 注入模式，回调路径与真对话框一致）/
+//   预览子窗口 / 100MB 下载+上传两端 sha256 对拍 + 进度单调/速度采样 / 队列 golden
+//   （终态行确定：done 行不显易变速度列）/ shfs 兜底浏览+传输（强制 shell 后端——测试
+//   sshd 带 sftp 子系统无法真缺席；后端判定路径与 Shell 一致且经离线单测锁定）。
+// 远端 fixture 经 shfs_run 直调（测试脚手架，不走 GUI）；测后远端/本地大文件清理。
+
+function ef_settle(int ms) :
+{
+    var int t = 0
+    while (t < ms) {
+        gui.update(50)
+        t = t + 50
+    }
+    return 1
+}
+
+function ef_find_row(int lb, string needle) :
+{
+    var int n = to_int(gui.listbox_count(lb))
+    var int i = 0
+    while (i < n) {
+        if (str_find(to_string(gui.listbox_get(lb, i)), needle) >= 0) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+function ef_abs(rel) :
+{
+    return dir_current() + `/` + to_string(rel)
+}
+
+// 远端命令直调（fixture/哈希）→ dict{ok, out}
+function ef_sh(cmd, tmo) :
+{
+    var dict r0 = dict_new()
+    dict_set(r0, `ok`, 0)
+    dict_set(r0, `out`, ``)
+    var any r = shfs.shfs_run(to_string(cmd), tmo)
+    if (type_of(r) == `notfound`) {
+        dict_set(r0, `out`, `RUN_FAIL: ` + shfs.shfs_last_error())
+        return r0
+    }
+    if (dict_has(r, `error`)) {
+        dict_set(r0, `out`, `TIMEOUT`)
+        return r0
+    }
+    var int ex = to_int(dict_get(r, `exit_status`))
+    if (ex == 0) {
+        dict_set(r0, `ok`, 1)
+    }
+    var string so = stream_to_str(dict_get(r, `stdout`))
+    if (ex != 0) {
+        so = so + `|stderr|` + stream_to_str(dict_get(r, `stderr`))
+    }
+    dict_set(r0, `out`, so)
+    return r0
+}
+
+// 远端 sha256（sha256sum 首列）；失败 → ``
+function ef_remote_sha(rpath) :
+{
+    var dict r = ef_sh(`sha256sum ` + shfs.shfs_quote(rpath), 300000)
+    if (to_int(dict_get(r, `ok`)) != 1) {
+        print(`    (ef_remote_sha 失败: ` + to_string(dict_get(r, `out`)) + `)`)
+        return ``
+    }
+    var list parts = str_split(str_trim(to_string(dict_get(r, `out`))), ` `)
+    if (list_size(parts) < 1) {
+        return ``
+    }
+    return to_string(list_get(parts, 0))
+}
+
+function ef_local_sha(lpath) :
+{
+    if (file_exists(lpath) != 1) {
+        return ``
+    }
+    return sha256_bytes(file_read_stream(lpath))
+}
+
+// 预置对话框注入应答（status ok + 单路径）
+function ef_inject_ok(p) :
+{
+    var dict resp = dict_new()
+    dict_set(resp, `status`, `ok`)
+    var list ps = list_new()
+    list_push(ps, to_string(p))
+    dict_set(resp, `paths`, ps)
+    gui_bus.bus_fd_inject(resp)
+    return 1
+}
+
+// 等文件列表出现含 needle 的行
+function ef_wait_list(string needle, int seconds) :
+{
+    var int guard = 0
+    while (guard < seconds * 5) {
+        if (ef_find_row(view_files.vf_h_list(), needle) >= 0) {
+            return 1
+        }
+        gui.update(200)
+        guard = guard + 1
+    }
+    return ef_find_row(view_files.vf_h_list(), needle) >= 0
+}
+
+// 等 title 含 titlepart 且 id > min_id 的最新任务到终态（min_id 防「空转匹配」：点击后新任务
+// 尚未注册时误配到同名的旧终态任务——shfs 上传/下载 title 同为本地路径必踩）；期间采样进度
+// （单调性/峰值速度）→ dict{id, state, mono, maxspeed, bytes, total, samples}（慢传输每 ~15s 打印进度）
+function ef_wait_task(string titlepart, int timeout_s, int min_id) :
+{
+    var dict out = dict_new()
+    dict_set(out, `id`, -1)
+    dict_set(out, `state`, `timeout`)
+    dict_set(out, `mono`, 1)
+    dict_set(out, `maxspeed`, 0)
+    dict_set(out, `bytes`, -1)
+    dict_set(out, `total`, -1)
+    dict_set(out, `samples`, 0)
+    dict_set(out, `error`, ``)
+    var int tid = -1
+    var int t0 = timestamp_ms()
+    var int last = -1
+    var int maxsp = 0
+    var int samples = 0
+    var int lastprog = t0
+    while (timestamp_ms() - t0 < timeout_s * 1000) {
+        gui.update(300)
+        if (tid < 0) {
+            var list snap = tasks.tasks_snapshot()
+            var int i = list_size(snap) - 1
+            while (i >= 0) {
+                var dict tk = list_get(snap, i)
+                if (to_int(dict_get(tk, `id`)) > min_id and str_find(to_string(dict_get(tk, `title`)), titlepart) >= 0) {
+                    tid = to_int(dict_get(tk, `id`))
+                    i = -1
+                }
+                i = i - 1
+            }
+        }
+        if (tid >= 0) {
+            var any tkv = tasks.tasks_get(tid)
+            if (type_of(tkv) == `dict`) {
+                var dict tk2 = tkv
+                var int b = to_int(dict_get(tk2, `bytes`))
+                samples = samples + 1
+                if (b < last) {
+                    dict_set(out, `mono`, 0)
+                }
+                last = b
+                if (to_int(dict_get(tk2, `has_speed`)) == 1) {
+                    var int sp = to_int(dict_get(tk2, `speed_bps`))
+                    if (sp > maxsp) {
+                        maxsp = sp
+                    }
+                }
+                var string st = to_string(dict_get(tk2, `state`))
+                if (st == `done` || st == `error` || st == `cancelled`) {
+                    dict_set(out, `id`, tid)
+                    dict_set(out, `state`, st)
+                    dict_set(out, `bytes`, b)
+                    dict_set(out, `total`, to_int(dict_get(tk2, `total`)))
+                    dict_set(out, `maxspeed`, maxsp)
+                    dict_set(out, `samples`, samples)
+                    dict_set(out, `error`, to_string(dict_get(tk2, `error`)))
+                    return out
+                }
+                if (timestamp_ms() - lastprog > 15000) {
+                    lastprog = timestamp_ms()
+                    var int tot = to_int(dict_get(tk2, `total`))
+                    var string pl = `    [#` + to_string(tid) + ` ` + st + `] ` + to_string(b) + `/` + to_string(tot)
+                    if (to_int(dict_get(tk2, `has_speed`)) == 1) {
+                        pl = pl + ` @ ` + tasks.format_speed(to_int(dict_get(tk2, `speed_bps`)))
+                    }
+                    print(pl)
+                }
+            }
+        }
+    }
+    dict_set(out, `maxspeed`, maxsp)
+    dict_set(out, `samples`, samples)
+    return out
+}
+
+function ef_queue_text() :
+{
+    var int lb = view_files.vf_h_queue()
+    var int n = to_int(gui.listbox_count(lb))
+    var string out = ``
+    var int i = 0
+    while (i < n) {
+        out = out + to_string(gui.listbox_get(lb, i)) + `\n`
+        i = i + 1
+    }
+    return out
+}
+
+// 当前最大任务 id（ef_wait_task 的 min_id 基线：点击前取，只认之后注册的新任务）
+function ef_max_task_id() :
+{
+    var int m = 0
+    for each (tk in tasks.tasks_snapshot()) {
+        var int tid = to_int(dict_get(tk, `id`))
+        if (tid > m) {
+            m = tid
+        }
+    }
+    return m
+}
+
+function run_e2e_files() :
+{
+    var string host = `127.0.0.1`
+    var int port = 2222
+    var string user = `gautotest`
+    var string pass = ``
+    if (list_size(ARGS) > 1) {
+        host = to_string(list_get(ARGS, 1))
+    }
+    if (list_size(ARGS) > 2) {
+        port = to_int(list_get(ARGS, 2))
+    }
+    if (list_size(ARGS) > 3) {
+        user = to_string(list_get(ARGS, 3))
+    }
+    if (list_size(ARGS) > 4) {
+        pass = to_string(list_get(ARGS, 4))
+    }
+    var int wflag = 0
+    for each (a in ARGS) {
+        if (to_string(a) == `-w`) {
+            wflag = 1
+        }
+    }
+    dir_create(`testcase/g3_golden`)
+    print(`== G3 E2E（真机 sshd ` + host + `:` + to_string(port) + `，Files 页全链路）==`)
+    ck(`启动在登录页`, MODE == 0)
+    gui.act(connmgr.cm_h_entry(), `set_text`, user + `@` + host + `:` + to_string(port))
+    gui.act(connmgr.cm_h_pw(), `set_text`, pass)
+    gui.act(connmgr.cm_h_connect(), `click`)
+    ck(`act 连接 → 进主页`, e2e_wait(cond_of(`main`), 40))
+    // 远端 fixture（脚手架直调，不走 GUI）
+    var dict fx = ef_sh(`rm -rf ~/g3 && mkdir -p ~/g3 && seq 1 100 > ~/g3/a.txt && seq 101 200 > ~/g3/b.txt && head -c 1048576 /dev/urandom > ~/g3/c.bin && echo FXOK$((6*7))`, 120000)
+    ck(`远端 fixture 就绪（FXOK42）`, to_int(dict_get(fx, `ok`)) == 1 and str_find(to_string(dict_get(fx, `out`)), `FXOK42`) >= 0)
+    // 进 Files 页：懒连接（首次进页才建 SFTP 子系统）+ 首载 home
+    gui_bus.bus_fd_inject_mode(1)
+    main_jump(2)
+    ck(`Files 页目录加载（懒连接 SFTP）`, ef_wait_list(`..`, 40))
+    ck(`后端判定 = sftp`, view_files.vf_backend() == `sftp`)
+    var string home = gui.text(view_files.vf_h_path())
+    ck(`路径栏 = 远端 home（绝对路径）`, str_starts_with(home, `/`) and str_len(home) > 1)
+    // 双击进入 g3/
+    var int grow = ef_find_row(view_files.vf_h_list(), `g3/`)
+    ck(`home 列表有 g3/ 行`, grow >= 0)
+    gui.act(view_files.vf_h_list(), `doubleclick`, grow)
+    ck(`双击进入 g3（a.txt 可见）`, ef_wait_list(`a.txt`, 20))
+    ck(`g3 条目齐全（b.txt/c.bin）`, ef_find_row(view_files.vf_h_list(), `b.txt`) >= 0 and ef_find_row(view_files.vf_h_list(), `c.bin`) >= 0)
+    var string cwd3 = gui.text(view_files.vf_h_path())
+    ck(`路径栏随进入更新`, str_find(cwd3, `/g3`) >= 0)
+    // —— 多选下载（automation act + 对话框注入 → 队列）——
+    var string dldir = ef_abs(`testcase/g3_dl`)
+    dir_create(`testcase/g3_dl`)
+    if (file_exists(dldir + `/a.txt`) == 1) {
+        file_delete(dldir + `/a.txt`)
+    }
+    if (file_exists(dldir + `/b.txt`) == 1) {
+        file_delete(dldir + `/b.txt`)
+    }
+    var int ra = ef_find_row(view_files.vf_h_list(), `a.txt`)
+    var int rb = ef_find_row(view_files.vf_h_list(), `b.txt`)
+    gui.act(view_files.vf_h_list(), `select`, ra)
+    ef_settle(100)
+    gui.act(view_files.vf_h_list(), `select`, rb, `primary`)
+    ef_settle(100)
+    ck(`act 多选 2 项（Ctrl 点击）`, list_size(gui.listbox_selection(view_files.vf_h_list())) == 2)
+    ef_inject_ok(dldir)
+    var int mid0 = ef_max_task_id()
+    gui.act(view_files.vf_h_download(), `click`)
+    var dict wa = ef_wait_task(dldir + `/a.txt`, 120, mid0)
+    var dict wb = ef_wait_task(dldir + `/b.txt`, 120, mid0)
+    ck(`两文件下载 done`, to_string(dict_get(wa, `state`)) == `done` and to_string(dict_get(wb, `state`)) == `done`)
+    ck(`a.txt 两端 sha256 一致`, ef_local_sha(dldir + `/a.txt`) == ef_remote_sha(cwd3 + `/a.txt`))
+    ck(`b.txt 两端 sha256 一致`, ef_local_sha(dldir + `/b.txt`) == ef_remote_sha(cwd3 + `/b.txt`))
+    ef_settle(300)
+    ck(`队列 2 行 ✓ 终态`, gui.listbox_count(view_files.vf_h_queue()) == 2 and str_find(to_string(gui.listbox_get(view_files.vf_h_queue(), 0)), `✓`) >= 0)
+    ck(`SFTP 下载行带 sha✓`, str_find(to_string(gui.listbox_get(view_files.vf_h_queue(), 0)), `sha✓`) >= 0)
+    // 校验按钮：重算本地 sha 与传输记录比对
+    gui.act(view_files.vf_h_queue(), `select`, 0)
+    ef_settle(100)
+    gui.act(view_files.vf_h_verify(), `click`)
+    ef_settle(200)
+    ck(`校验按钮 → 校验一致`, str_find(view_files.vf_msg_get(), `校验一致`) >= 0)
+    // —— 预览（双击文件 → 只读子窗口 head）——
+    gui.act(view_files.vf_h_list(), `doubleclick`, ef_find_row(view_files.vf_h_list(), `a.txt`))
+    var int pguard = 0
+    while (view_files.vf_h_preview() == 0 and pguard < 50) {
+        gui.update(200)
+        pguard = pguard + 1
+    }
+    ck(`双击文件 → 预览窗口`, view_files.vf_h_preview() != 0)
+    ck(`预览内容 = 远端 head（含末行 100）`, str_find(gui.text(view_files.vf_h_preview_text()), `100`) >= 0)
+    ck(`预览只读`, to_bool(gui.get(view_files.vf_h_preview_text(), `readonly`)) == true)
+    gui.act(view_files.vf_h_preview_close(), `click`)
+    ef_settle(200)
+    ck(`预览可关闭`, view_files.vf_h_preview() == 0)
+    // —— 100MB 下载：进度/速度曲线 + 两端 sha256 ——
+    var dict big = ef_sh(`head -c 104857600 /dev/urandom > ` + shfs.shfs_quote(cwd3 + `/big.bin`) + ` && echo BIGOK`, 600000)
+    ck(`远端 100MB 生成（BIGOK）`, to_int(dict_get(big, `ok`)) == 1 and str_find(to_string(dict_get(big, `out`)), `BIGOK`) >= 0)
+    var string rsha_big = ef_remote_sha(cwd3 + `/big.bin`)
+    ck(`远端 sha256sum 取得`, str_len(rsha_big) == 64)
+    gui.act(view_files.vf_h_refresh(), `click`)
+    ck(`刷新后 big.bin 可见`, ef_wait_list(`big.bin`, 30))
+    ck(`big.bin 行大小 = 100.0 MB`, str_find(to_string(gui.listbox_get(view_files.vf_h_list(), ef_find_row(view_files.vf_h_list(), `big.bin`))), `100.0 MB`) >= 0)
+    var string biglocal = dldir + `/big.bin`
+    if (file_exists(biglocal) == 1) {
+        file_delete(biglocal)
+    }
+    gui.act(view_files.vf_h_list(), `select`, ef_find_row(view_files.vf_h_list(), `big.bin`))
+    ef_settle(100)
+    ef_inject_ok(biglocal)
+    var int midbig = ef_max_task_id()
+    gui.act(view_files.vf_h_download(), `click`)
+    var dict wbig = ef_wait_task(biglocal, 1800, midbig)
+    print(`    big下载: state=` + to_string(dict_get(wbig, `state`)) + ` bytes=` + to_string(dict_get(wbig, `bytes`)) + `/` + to_string(dict_get(wbig, `total`)) + ` 峰值速度=` + tasks.format_speed(to_int(dict_get(wbig, `maxspeed`))) + ` 采样=` + to_string(dict_get(wbig, `samples`)))
+    ck(`100MB 下载 done`, to_string(dict_get(wbig, `state`)) == `done`)
+    ck(`进度单调不倒退`, to_int(dict_get(wbig, `mono`)) == 1)
+    ck(`总量 = 104857600`, to_int(dict_get(wbig, `total`)) == 104857600)
+    ck(`完成字节 = 总量`, to_int(dict_get(wbig, `bytes`)) == 104857600)
+    ck(`速度采样 > 0`, to_int(dict_get(wbig, `maxspeed`)) > 0)
+    ck(`采样次数充分（≥10）`, to_int(dict_get(wbig, `samples`)) >= 10)
+    ck(`100MB 下载两端 sha256 一致`, ef_local_sha(biglocal) == rsha_big)
+    // —— 100MB 上传（同名覆盖回远端，内容同 → 哈希对拍）——
+    ef_inject_ok(biglocal)
+    var int midup = ef_max_task_id()
+    gui.act(view_files.vf_h_upload(), `click`)
+    var dict wup = ef_wait_task(cwd3 + `/big.bin`, 1800, midup)
+    print(`    big上传: state=` + to_string(dict_get(wup, `state`)) + ` bytes=` + to_string(dict_get(wup, `bytes`)) + `/` + to_string(dict_get(wup, `total`)) + ` 峰值速度=` + tasks.format_speed(to_int(dict_get(wup, `maxspeed`))) + ` 采样=` + to_string(dict_get(wup, `samples`)))
+    ck(`100MB 上传 done`, to_string(dict_get(wup, `state`)) == `done`)
+    ck(`上传进度单调`, to_int(dict_get(wup, `mono`)) == 1)
+    ck(`100MB 上传两端 sha256 一致`, ef_remote_sha(cwd3 + `/big.bin`) == rsha_big)
+    // —— 队列 golden（全部终态：done 行无速度列，跨运行确定）——
+    ef_settle(600)
+    var string qtext = ef_queue_text()
+    if (wflag == 1) {
+        file_write_stream(`testcase/g3_golden/e2e_files_queue.txt`, str_to_stream(qtext))
+        file_write_stream(`testcase/g3_golden/e2e_files.png`, gui.snapshot(W))
+        print(`  (golden 基线已写入：e2e_files_queue.txt / e2e_files.png)`)
+    } else {
+        if (file_exists(`testcase/g3_golden/e2e_files_queue.txt`) == 1) {
+            ck(`队列 golden 一致`, qtext == file_read(`testcase/g3_golden/e2e_files_queue.txt`))
+        } else {
+            print(`  (无队列 golden——先 -w 生成)`)
+        }
+    }
+    // —— shfs 兜底（强制 shell 后端；测试 sshd 带 sftp 子系统无法真缺席，判定路径同 Shell）——
+    view_files.vf_test_force_backend(`shell`)
+    gui.act(view_files.vf_h_refresh(), `click`)
+    ef_settle(1500)
+    ck(`shell 后端重载目录（msg 标注）`, str_find(view_files.vf_msg_get(), `shell 后端`) >= 0)
+    ck(`shell 后端条目可见（c.bin）`, ef_find_row(view_files.vf_h_list(), `c.bin`) >= 0)
+    var string dldir2 = ef_abs(`testcase/g3_dl2`)
+    dir_create(`testcase/g3_dl2`)
+    var string clocal = dldir2 + `/c.bin`
+    if (file_exists(clocal) == 1) {
+        file_delete(clocal)
+    }
+    var string rsha_c = ef_remote_sha(cwd3 + `/c.bin`)
+    ck(`shfs 阶段远端 sha 取得`, str_len(rsha_c) == 64)
+    gui.act(view_files.vf_h_list(), `select`, ef_find_row(view_files.vf_h_list(), `c.bin`))
+    ef_settle(100)
+    ef_inject_ok(clocal)
+    var int midc = ef_max_task_id()
+    gui.act(view_files.vf_h_download(), `click`)
+    var dict wc = ef_wait_task(clocal, 600, midc)
+    var string lsha_c = ef_local_sha(clocal)
+    var int cfs = -1
+    if (file_exists(clocal) == 1) {
+        cfs = file_size(clocal)
+    }
+    print(`    shfs下载: task=#` + to_string(dict_get(wc, `id`)) + ` state=` + to_string(dict_get(wc, `state`)) + ` bytes=` + to_string(dict_get(wc, `bytes`)) + `/` + to_string(dict_get(wc, `total`)) + ` filesize=` + to_string(cfs) + ` localsha=` + lsha_c + ` remotesha=` + rsha_c)
+    ck(`shfs 下载 done`, to_string(dict_get(wc, `state`)) == `done`)
+    ck(`shfs 下载字节 = 总量（1MB）`, to_int(dict_get(wc, `bytes`)) == 1048576 and to_int(dict_get(wc, `total`)) == 1048576)
+    ck(`shfs 下载 sha256 一致`, lsha_c == rsha_c)
+    ef_inject_ok(clocal)
+    var int midcu = ef_max_task_id()
+    gui.act(view_files.vf_h_upload(), `click`)
+    var dict wcu = ef_wait_task(clocal, 600, midcu)
+    ck(`shfs 上传 done（新任务 #` + to_string(dict_get(wcu, `id`)) + `）`, to_string(dict_get(wcu, `state`)) == `done` and to_int(dict_get(wcu, `id`)) > to_int(dict_get(wc, `id`)))
+    ck(`shfs 上传 sha256 一致`, ef_remote_sha(cwd3 + `/c.bin`) == rsha_c)
+    // —— 清理：远端 fixture + 本地大文件 ——
+    var dict cl = ef_sh(`rm -rf ~/g3 && echo CLEANOK`, 60000)
+    ck(`远端清理（CLEANOK）`, to_int(dict_get(cl, `ok`)) == 1 and str_find(to_string(dict_get(cl, `out`)), `CLEANOK`) >= 0)
+    if (file_exists(biglocal) == 1) {
+        file_delete(biglocal)
+    }
+    if (file_exists(dldir + `/a.txt`) == 1) {
+        file_delete(dldir + `/a.txt`)
+    }
+    if (file_exists(dldir + `/b.txt`) == 1) {
+        file_delete(dldir + `/b.txt`)
+    }
+    if (file_exists(clocal) == 1) {
+        file_delete(clocal)
+    }
+    file_write_stream(`spikes/out/g3_e2e_final.png`, gui.snapshot(W))
+    print(``)
+    print(`G3 E2E 小结: PASS=` + to_string(PASS) + ` FAIL=` + to_string(FAIL))
+    gui.quit()
+}
+
+// ==================== G4 验收：离线自检 + 真机 E2E ====================
+// g4check：无 sshd/无显示器（offscreen）——Tasks/Ports 两页全 GUI 流程（act 驱动，automation
+//   同路径）：合成任务渲染/日志尾随/终止（页内 confirm→stop_flag）/清理/新建远端命令禁用态；
+//   规则 增（L/D/R，R 离线优雅标拒绝）/双击停用启用/编辑重建（旧端口释放实证）/删除（confirm）/
+//   跨页终止（Tasks 杀 fwd 任务 → Ports 规则删除）。本地监听是真实 tcp_listen（回环，红线内）。
+// e2eg4：真机本地 sshd（127.0.0.1:2222，红线）——远端 python http.server + Windows 侧 curl：
+//   -L 直通 / -D SOCKS5 / ≥10 并发转发 / Tasks 页终止 fwd 任务联动删规则 / -R 全回环
+//   （远端 curl → sshd → forwarded-tcpip → 本进程 echo emit）；「加规则→启→curl→删」全经 GUI act。
+
+function g4_settle(int ms) :
+{
+    // 分片泵 mainloop（bus_tick/render_flush/事件 handler 都在里面跑）
+    var int t = 0
+    while (t < ms) {
+        gui.update(50)
+        t = t + 50
+    }
+    return 1
+}
+
+function g4_find_row(int lb, string needle) :
+{
+    var int n = to_int(gui.listbox_count(lb))
+    var int i = 0
+    while (i < n) {
+        if (str_find(to_string(gui.listbox_get(lb, i)), needle) >= 0) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// g4_ports_add：GUI 路径加规则（automation act 同路径）：添加按钮 → 选类型 → 填表 → 确定
+function g4_ports_add(string kind, string local, string target) :
+{
+    gui.act(view_ports.vp_h_add(), `click`)
+    g4_settle(120)
+    if (kind == `L`) {
+        gui.act(view_ports.vp_h_radio_l(), `toggle`)
+    }
+    if (kind == `R`) {
+        gui.act(view_ports.vp_h_radio_r(), `toggle`)
+    }
+    if (kind == `D`) {
+        gui.act(view_ports.vp_h_radio_d(), `toggle`)
+    }
+    g4_settle(80)
+    gui.act(view_ports.vp_h_local(), `set_text`, local)
+    if (target != ``) {
+        gui.act(view_ports.vp_h_target(), `set_text`, target)
+    }
+    g4_settle(80)
+    gui.act(view_ports.vp_h_ok(), `click`)
+    g4_settle(200)
+    return 1
+}
+
+function g4_find_rule(string ty) :
+{
+    var list rs = fwd.fwd_rules_snapshot()
+    var int i = 0
+    while (i < list_size(rs)) {
+        var dict fr = list_get(rs, i)
+        if (to_string(dict_get(fr, `type`)) == ty) {
+            return fr
+        }
+        i = i + 1
+    }
+    return dict_get(__G4_NF_SRC, `__g4_missing__`)
+}
+
+// Windows 侧子进程（curl）：起进程 → 泵 GUI 直到退出（期限防卡死）→ 收 stdout
+function g4_run(string cmd) :
+{
+    var int h = new_process(cmd)
+    if (h <= 0) {
+        return `PROC_FAIL`
+    }
+    var int deadline = timestamp_ms() + 15000
+    while (process_running(h) == 1 and timestamp_ms() < deadline) {
+        gui.update(100)
+    }
+    var string out = process_read(h)
+    process_close(h)
+    return out
+}
+
+// ≥10 并发：全部起完再统一泵（真并发，非逐个串行）→ 收全部输出
+function g4_run_many(list cmds) :
+{
+    var list hs = list_new()
+    for each (c in cmds) {
+        list_push(hs, new_process(to_string(c)))
+    }
+    var int deadline = timestamp_ms() + 25000
+    var int running = 1
+    while (running == 1 and timestamp_ms() < deadline) {
+        running = 0
+        for each (h in hs) {
+            if (to_int(h) > 0 and process_running(to_int(h)) == 1) {
+                running = 1
+            }
+        }
+        gui.update(100)
+    }
+    var list outs = list_new()
+    for each (h in hs) {
+        if (to_int(h) > 0) {
+            list_push(outs, process_read(to_int(h)))
+            process_close(to_int(h))
+        } else {
+            list_push(outs, `PROC_FAIL`)
+        }
+    }
+    return outs
+}
+
+function run_g4check() :
+{
+    print(`== G4 离线自检（g4check：无 sshd，Tasks/Ports 全 GUI 流程）==`)
+    // —— A. Tasks 页：合成任务（覆盖 下载/转发/远端/会话 四族 + 进度/日志/终态）——
+    var int t1 = tasks.tasks_register(`download`, `dist.tar.gz`)
+    tasks.tasks_set_total(t1, 2000000)
+    tasks.tasks_add_bytes(t1, 1240000)
+    tasks.tasks_log_append(t1, `chunk 1 ok`)
+    tasks.tasks_log_append(t1, `sha256 pending`)
+    var int t2 = tasks.tasks_register(`fwd`, `-L 127.0.0.1:17999 -> localhost:80`)
+    var int t3 = tasks.tasks_register(`remote`, `sleep 100`)
+    var int t4 = tasks.tasks_register(`shell`, `gautotest@wsl`)
+    tasks.tasks_set_state(t4, `done`)
+    main_jump(3)
+    g4_settle(400)
+    var int TL = view_tasks.tk_h_list()
+    ck(`Tasks：合成 4 任务全渲染`, gui.listbox_count(TL) == 4)
+    var string row0 = to_string(gui.listbox_get(TL, 0))
+    ck(`Tasks：行 = #id/类型/状态/进度拼接`, str_find(row0, `#` + to_string(t1)) >= 0 and str_find(row0, `下载`) >= 0 and str_find(row0, `62%`) >= 0 and str_find(row0, `dist.tar.gz`) >= 0)
+    ck(`Tasks：会话任务终态显示`, str_find(to_string(gui.listbox_get(TL, 3)), `完成`) >= 0)
+    // 选中 → 日志尾随
+    gui.act(TL, `select`, 0)
+    g4_settle(200)
+    ck(`Tasks：选中即日志尾随`, str_find(gui.text(view_tasks.tk_h_log()), `chunk 1 ok`) >= 0 and str_find(gui.text(view_tasks.tk_h_log()), `sha256 pending`) >= 0)
+    ck(`Tasks：日志头标注任务`, str_find(gui.text(view_tasks.tk_h_log_hdr()), `任务 #` + to_string(t1)) >= 0)
+    // 终止 remote 任务：页内 confirm → stop_flag（agent_poll 的 TASK_STOP 消费面，G5 点亮）
+    gui.act(TL, `select`, 2)
+    g4_settle(150)
+    gui.act(view_tasks.tk_h_kill(), `click`)
+    g4_settle(150)
+    ck(`Tasks：终止进页内确认态`, to_bool(gui.get(view_tasks.tk_h_yes(), `visible`)) and str_find(gui.text(view_tasks.tk_h_confirm_lbl()), `#` + to_string(t3)) >= 0)
+    gui.act(view_tasks.tk_h_yes(), `click`)
+    g4_settle(250)
+    var any t3v = tasks.tasks_get(t3)
+    ck(`Tasks：确认 → remote stop_flag=1`, type_of(t3v) != `notfound` and to_int(dict_get(t3v, `stop_flag`)) == 1)
+    // 清理已完成：105 条 done 灌入 → prune_done(100) 留 100
+    var int pi = 0
+    while (pi < 105) {
+        var int pd = tasks.tasks_register(`download`, `prune-` + to_string(pi))
+        tasks.tasks_set_state(pd, `done`)
+        pi = pi + 1
+    }
+    g4_settle(200)
+    ck(`Tasks：灌入后 109 行`, gui.listbox_count(TL) == 109)
+    gui.act(view_tasks.tk_h_prune(), `click`)
+    g4_settle(300)
+    ck(`Tasks：清理已完成（留 100 done + 3 active）`, gui.listbox_count(TL) == 103)
+    ck(`Tasks：清理消息`, str_find(gui.text(view_tasks.tk_h_msg()), `清理`) >= 0)
+    // 新建远端命令：agent 缺席 → 禁用 + tooltip 提示（G5 部署点亮）
+    var any nnode = gui.tree(view_tasks.tk_h_newcmd(), 0)
+    ck(`Tasks：agent 缺席 → 新建远端命令禁用`, to_bool(dict_get(nnode, `enabled`)) == false)
+    ck(`Tasks：禁用原因入 tooltip`, str_find(to_string(dict_get(nnode, `tooltip`)), `agent`) >= 0)
+    // —— B. Ports 页：规则增改启停删（本地监听真开真关，回环红线内）——
+    main_jump(4)
+    g4_settle(400)
+    var int PL = view_ports.vp_h_list()
+    // 表单校验：空本地端口 → 错误行提示，不入表
+    gui.act(view_ports.vp_h_add(), `click`)
+    g4_settle(150)
+    gui.act(view_ports.vp_h_ok(), `click`)
+    g4_settle(150)
+    ck(`Ports：空表单被拒（错误提示）`, str_find(gui.text(view_ports.vp_h_form_err()), `请填写`) >= 0 and gui.listbox_count(PL) == 0)
+    gui.act(view_ports.vp_h_radio_l(), `toggle`)
+    g4_settle(80)
+    gui.act(view_ports.vp_h_local(), `set_text`, `18999`)
+    gui.act(view_ports.vp_h_target(), `set_text`, `localhost:80`)
+    g4_settle(80)
+    gui.act(view_ports.vp_h_ok(), `click`)
+    g4_settle(250)
+    ck(`Ports：GUI 表单加 -L 规则`, gui.listbox_count(PL) == 1 and str_find(to_string(gui.listbox_get(PL, 0)), `-L`) >= 0 and str_find(to_string(gui.listbox_get(PL, 0)), `18999`) >= 0 and str_find(to_string(gui.listbox_get(PL, 0)), `启用`) >= 0)
+    // -D SOCKS5（本地监听；无目标输入）
+    g4_ports_add(`D`, `18998`, ``)
+    ck(`Ports：-D SOCKS5 规则`, gui.listbox_count(PL) == 2 and g4_find_row(PL, `SOCKS5`) >= 0)
+    // -R 离线：全局请求发不出去 → 优雅标注「服务端拒绝」，不崩不留半态
+    g4_ports_add(`R`, `18900`, `localhost:9`)
+    ck(`Ports：-R 离线优雅标注`, gui.listbox_count(PL) == 3 and g4_find_row(PL, `拒绝`) >= 0)
+    // 双击 = 停用/启用切换；工具条按钮同语义
+    gui.act(PL, `doubleclick`, 0)
+    g4_settle(250)
+    ck(`Ports：双击停用`, str_find(to_string(gui.listbox_get(PL, 0)), `停用`) >= 0)
+    gui.act(view_ports.vp_h_toggle(), `click`)
+    g4_settle(250)
+    ck(`Ports：按钮重新启用`, str_find(to_string(gui.listbox_get(PL, 0)), `启用`) >= 0)
+    // 编辑 = 同类型删重建：预填原值，改端口后旧监听释放（重加旧端口成功为证）
+    gui.act(view_ports.vp_h_edit(), `click`)
+    g4_settle(200)
+    ck(`Ports：编辑表单预填原值`, gui.text(view_ports.vp_h_local()) == `127.0.0.1:18999`)
+    gui.act(view_ports.vp_h_local(), `set_text`, `127.0.0.1:19999`)
+    gui.act(view_ports.vp_h_target(), `set_text`, `localhost:8080`)
+    g4_settle(80)
+    gui.act(view_ports.vp_h_ok(), `click`)
+    g4_settle(250)
+    ck(`Ports：编辑重建（19999/8080，仍 3 条）`, gui.listbox_count(PL) == 3 and g4_find_row(PL, `19999`) >= 0 and g4_find_row(PL, `8080`) >= 0)
+    // 旧端口最终释放：fwd_net_close = tcp_close_with_linger（快照行为），后台 reaper ~500ms
+    // 窗口内重绑会 EADDRINUSE——有界重试等释放（实测窗口 ≤1s），非 GUI 路径断言
+    var int rebind = -1
+    var int rb_deadline = timestamp_ms() + 5000
+    while (rebind < 0 and timestamp_ms() < rb_deadline) {
+        var any rb = fwd.fwd_add_rule(`L`, `18999:localhost:80`)
+        if (type_of(rb) != `notfound`) {
+            rebind = to_int(rb)
+        } else {
+            g4_settle(250)
+        }
+    }
+    ck(`Ports：编辑后旧端口释放（linger 窗口内有界重试）`, rebind >= 0)
+    if (rebind >= 0) {
+        fwd.fwd_del_rule(rebind)
+    }
+    g4_settle(300)
+    // 删除（页内 confirm）——目标 = -D 18998 规则
+    var int delrow = g4_find_row(PL, `18998`)
+    gui.act(PL, `select`, delrow)
+    g4_settle(150)
+    gui.act(view_ports.vp_h_del(), `click`)
+    g4_settle(150)
+    ck(`Ports：删除进确认态`, str_find(gui.text(view_ports.vp_h_confirm_lbl()), `18998`) >= 0)
+    gui.act(view_ports.vp_h_del_yes(), `click`)
+    g4_settle(250)
+    ck(`Ports：确认删除（余 2 条：19999 L + 离线 R）`, gui.listbox_count(PL) == 2)
+    // —— C. 跨页联动：Tasks 页终止 fwd 任务 → 规则删除（终止按任务族派发）——
+    main_jump(3)
+    g4_settle(300)
+    var int frow = g4_find_row(TL, `19999`)
+    ck(`Tasks：fwd 任务可见（19999 规则）`, frow >= 0)
+    gui.act(TL, `select`, frow)
+    g4_settle(150)
+    gui.act(view_tasks.tk_h_kill(), `click`)
+    g4_settle(150)
+    gui.act(view_tasks.tk_h_yes(), `click`)
+    g4_settle(250)
+    ck(`Tasks：终止 fwd 任务 → 规则联动删除（fwd 表余 1 条离线 R）`, list_size(fwd.fwd_rules_snapshot()) == 1)
+    // Ports 页非活动时其 listbox 不重建（render tick 只刷当前视图——设计行为）；跳回验证 UI
+    main_jump(4)
+    g4_settle(300)
+    ck(`Ports：联动删除后列表同步（19999 已消失）`, gui.listbox_count(PL) == 1 and g4_find_row(PL, `19999`) < 0)
+    // 收尾：关全部本地监听 + 页面截图存档
+    fwd.fwd_shutdown()
+    main_jump(3)
+    g4_settle(300)
+    file_write_stream(`spikes/out/g4_tasks.png`, gui.snapshot(W))
+    main_jump(4)
+    g4_settle(300)
+    file_write_stream(`spikes/out/g4_ports.png`, gui.snapshot(W))
+    print(``)
+    print(`G4 离线自检小结: PASS=` + to_string(PASS) + ` FAIL=` + to_string(FAIL))
+    gui.quit()
+}
+
+// e2eg4 专用：-R 回环目标 = 本进程 emit 的最小 HTTP echo（127.0.0.1:18301，G4_SRV 开关收口）
+event g4_http_echo() :
+body:
+{
+    var int srv = tcp_listen(18301)
+    if (srv < 0) {
+        return 0
+    }
+    while (G4_SRV == 1) {
+        var int c = tcp_accept(srv, 300)
+        if (c >= 0) {
+            var string req = ``
+            var int g = 0
+            while (g < 8 and str_find(req, `\r\n\r\n`) < 0) {
+                var any chunk = tcp_recv(c, 500)
+                if (type_of(chunk) == `notfound`) {
+                    g = 8
+                } else {
+                    req = req + to_string(chunk)
+                    g = g + 1
+                }
+            }
+            tcp_send(c, `HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 8\r\nConnection: close\r\n\r\nG4ECHO5\n`)
+            tcp_close_with_linger(c)
+        }
+    }
+    tcp_close(srv)
+    return 0
+}
+
+// emit 经定时器上下文发出（G2 纪律：gui 事件 handler 内直接 emit 不被调度）
+function g4_start_echo(arg) :
+{
+    emit g4_http_echo()
+    return 1
+}
+
+function run_e2e_g4() :
+{
+    var string host = `127.0.0.1`
+    var int port = 2222
+    var string user = `gautotest`
+    var string pass = ``
+    if (list_size(ARGS) > 1) {
+        host = to_string(list_get(ARGS, 1))
+    }
+    if (list_size(ARGS) > 2) {
+        port = to_int(list_get(ARGS, 2))
+    }
+    if (list_size(ARGS) > 3) {
+        user = to_string(list_get(ARGS, 3))
+    }
+    if (list_size(ARGS) > 4) {
+        pass = to_string(list_get(ARGS, 4))
+    }
+    var int wflag = 0
+    for each (a in ARGS) {
+        if (to_string(a) == `-w`) {
+            wflag = 1
+        }
+    }
+    dir_create(`testcase/g4_golden`)
+    print(`== G4 E2E（真机 sshd ` + host + `:` + to_string(port) + `，转发全链路）==`)
+    ck(`启动在登录页`, MODE == 0)
+    e2e_login(user, host, port, pass)
+    ck(`连接 → 进主页`, e2e_wait(cond_of(`main`), 30))
+    e2e_wait(cond_has(`contains`, `$`), 15)
+    // 远端 HTTP 服务（shell 页后台起 python http.server——「后台跑 + 切页」并存面）+ 探针文件
+    e2e_type(`mkdir -p g4www && echo G4FILE9 > g4www/probe.txt`)
+    e2e_enter()
+    e2e_type(`(cd g4www && nohup python3 -m http.server 8123 --bind 127.0.0.1 >/tmp/g4http.log 2>&1 &) ; echo G4SRV$((3*4))`)
+    e2e_enter()
+    ck(`远端 http.server 就绪（G4SRV12）`, e2e_wait(cond_has(`contains`, `G4SRV12`), 15))
+    // —— -L：GUI 表单加规则 → Windows curl 经转发取远端文件 ——
+    main_jump(4)
+    g4_settle(400)
+    g4_ports_add(`L`, `127.0.0.1:18123`, `127.0.0.1:8123`)
+    var int PL = view_ports.vp_h_list()
+    ck(`-L 规则入列`, g4_find_row(PL, `18123`) >= 0)
+    var string out1 = g4_run(`curl.exe -s --max-time 10 http://127.0.0.1:18123/probe.txt`)
+    ck(`curl 经 -L 转发取回文件（G4FILE9）`, str_find(out1, `G4FILE9`) >= 0)
+    g4_settle(300)
+    var any lfr = g4_find_rule(`-L`)
+    var any lst = fwd.fwd_stats(dict_get(lfr, `id`))
+    ck(`-L 规则流量统计 > 0`, type_of(lst) != `notfound` and to_int(dict_get(lst, `bytes`)) > 0)
+    // —— -D：SOCKS5 ——
+    g4_ports_add(`D`, `127.0.0.1:18124`, ``)
+    var string out2 = g4_run(`curl.exe -s --max-time 10 --socks5 127.0.0.1:18124 http://127.0.0.1:8123/probe.txt`)
+    ck(`curl 经 -D SOCKS5 取回文件（G4FILE9）`, str_find(out2, `G4FILE9`) >= 0)
+    // —— ≥10 并发转发：10 条 -L 规则 + 10 路 curl 同时打 ——
+    var int i = 0
+    while (i < 10) {
+        g4_ports_add(`L`, `127.0.0.1:` + to_string(18200 + i), `127.0.0.1:8123`)
+        i = i + 1
+    }
+    ck(`规则数 = 12（1 L + 1 D + 10 并发）`, list_size(fwd.fwd_rules_snapshot()) == 12)
+    var list cmds = list_new()
+    i = 0
+    while (i < 10) {
+        list_push(cmds, `curl.exe -s --max-time 15 http://127.0.0.1:` + to_string(18200 + i) + `/probe.txt`)
+        i = i + 1
+    }
+    var list outs = g4_run_many(cmds)
+    var int okc = 0
+    for each (o in outs) {
+        if (str_find(to_string(o), `G4FILE9`) >= 0) {
+            okc = okc + 1
+        }
+    }
+    ck(`10 路并发转发全部可达（10/10）`, okc == 10)
+    // —— Tasks 页：fwd 任务可见 + 终止联动删规则（跨页一致性）——
+    main_jump(3)
+    g4_settle(400)
+    var int TL = view_tasks.tk_h_list()
+    var int frow = g4_find_row(TL, `18123`)
+    ck(`Tasks：-L 18123 转发任务可见`, frow >= 0)
+    gui.act(TL, `select`, frow)
+    g4_settle(150)
+    gui.act(view_tasks.tk_h_kill(), `click`)
+    g4_settle(150)
+    gui.act(view_tasks.tk_h_yes(), `click`)
+    g4_settle(300)
+    ck(`Tasks：终止 fwd 任务 → 规则删除（余 11）`, list_size(fwd.fwd_rules_snapshot()) == 11)
+    // —— -R 全回环：远端 curl → sshd(18300) → forwarded-tcpip → 本进程 echo(18301) ——
+    G4_SRV = 1
+    gui.after(1, `g4_start_echo`, 0)
+    g4_settle(300)
+    main_jump(4)
+    g4_ports_add(`R`, `18300`, `127.0.0.1:18301`)
+    g4_settle(600)
+    var any rfr = g4_find_rule(`-R`)
+    var string rstate = ``
+    if (type_of(rfr) != `notfound`) {
+        var any rraw = fwd.fwd_rule_get(dict_get(rfr, `id`))
+        if (type_of(rraw) != `notfound`) {
+            rstate = to_string(dict_get(rraw, `greq_state`))
+        }
+    }
+    ck(`-R tcpip-forward 被服务端接受（greq ok）`, rstate == `ok`)
+    main_jump(1)
+    g4_settle(400)
+    e2e_type(`curl -s --max-time 8 http://127.0.0.1:18300/x || wget -qO- http://127.0.0.1:18300/x`)
+    e2e_enter()
+    ck(`-R 回环数据面（远端→本进程 echo，G4ECHO5）`, e2e_wait(cond_has(`contains`, `G4ECHO5`), 20))
+    // golden 参考产物（结构性断言为主，截图供目视）
+    if (wflag == 1) {
+        main_jump(4)
+        g4_settle(500)
+        file_write_stream(`testcase/g4_golden/e2e_ports.png`, gui.snapshot(W))
+        main_jump(3)
+        g4_settle(500)
+        file_write_stream(`testcase/g4_golden/e2e_tasks.png`, gui.snapshot(W))
+        print(`  (golden 基线已写入：e2e_ports.png / e2e_tasks.png)`)
+    }
+    // 收尾：关 echo、清远端
+    G4_SRV = 0
+    main_jump(1)
+    g4_settle(300)
+    e2e_type(`pkill -f "http.server 8123" ; rm -rf g4www ; echo G4CLEAN$((6*7))`)
+    e2e_enter()
+    ck(`远端清理（G4CLEAN42）`, e2e_wait(cond_has(`contains`, `G4CLEAN42`), 15))
+    file_write_stream(`spikes/out/g4_e2e_final.png`, gui.snapshot(W))
+    print(``)
+    print(`G4 E2E 小结: PASS=` + to_string(PASS) + ` FAIL=` + to_string(FAIL))
+    gui.quit()
+}
+
 // ==================== 主流程 ====================
 
 ARGS = args()
@@ -587,7 +1522,7 @@ if (list_size(ARGS) > 0) {
     MODE_ARG = to_string(list_get(ARGS, 0))
 }
 
-if (MODE_ARG != `e2e`) {
+if (MODE_ARG != `e2e` and MODE_ARG != `e2eg4` and MODE_ARG != `e2efiles`) {
     try {
         CLI = config.config_parse_cli(ARGS)
     } catch (e) {
@@ -602,24 +1537,26 @@ FRAME_MAIN = gui.frame(W)
 connmgr.cm_build(FRAME_LOGIN)
 build_main_page()
 
-// 视图注册表（统一协议——docs/02 §3；view_shell G2 真注册，其余 G3-G5 填名字）
+// 视图注册表（统一协议——docs/02 §3；G4：view_tasks/view_ports 真注册，Files/Mirror/Command = G3/G5）
 gui_bus.bus_register_view(`view_shell`, `vs_build`, `vs_refresh`, `vs_on_show`, `vs_on_hide`, `vs_on_reserve_key`)
-gui_bus.bus_register_view(`view_files`, ``, ``, ``, ``, ``)
-gui_bus.bus_register_view(`view_tasks`, ``, ``, ``, ``, ``)
-gui_bus.bus_register_view(`view_ports`, ``, ``, ``, ``, ``)
+gui_bus.bus_register_view(`view_files`, `vf_build`, `vf_refresh`, `vf_on_show`, `vf_on_hide`, `vf_on_reserve_key`)
+gui_bus.bus_register_view(`view_tasks`, `tk_build`, `tk_refresh`, `tk_on_show`, `tk_on_hide`, `tk_on_reserve_key`)
+gui_bus.bus_register_view(`view_ports`, `vp_build`, `vp_refresh`, `vp_on_show`, `vp_on_hide`, `vp_on_reserve_key`)
 gui_bus.bus_register_view(`view_mirror`, ``, ``, ``, ``, ``)
 gui_bus.bus_register_view(`view_command`, ``, ``, ``, ``, ``)
 gui_bus.bus_set_callbacks(`on_connect_done`, `on_session_end`, `main_reserved`)
 gui_bus.bus_set_data_fn(`vs_on_data`)
 gui_bus.bus_set_anchor(ANCHOR)
+gui_bus.bus_set_window(W)
 gui_bus.bus_start(STATUS_LBL, HINT_LBL)
 gui.on(W, `key`, `main_on_key`)
 gui.on(W, `resize`, `main_on_resize`)
+gui.on(W, `file_dialog`, `main_on_file_dialog`)
 build_menus()
 
-// 初始页：无参=登录页（ADR-4）；`main`/`selfcheck` 直接主页形态
+// 初始页：无参=登录页（ADR-4）；`main`/`selfcheck`/`g4check` 直接主页形态
 var int START_MAIN = 0
-if (MODE_ARG == `main` or MODE_ARG == `selfcheck`) {
+if (MODE_ARG == `main` or MODE_ARG == `selfcheck` or MODE_ARG == `g4check`) {
     START_MAIN = 1
 }
 show_page(START_MAIN)
@@ -644,6 +1581,12 @@ if (MODE_ARG == `selfcheck`) {
     run_selfcheck()
 } else if (MODE_ARG == `e2e`) {
     run_e2e()
+} else if (MODE_ARG == `g4check`) {
+    run_g4check()
+} else if (MODE_ARG == `e2eg4`) {
+    run_e2e_g4()
+} else if (MODE_ARG == `e2efiles`) {
+    run_e2e_files()
 } else {
     gui.mainloop()
 }

@@ -1,11 +1,13 @@
-// gui_bus.tb — GUI 层与快照层的数据总线（G2 实装，docs/02 §2/§3/§5）
+// gui_bus.tb — GUI 层与快照层的数据总线（G2 实装，docs/02 §2/§3/§5；G3 增 file_dialog 串行队列 §6）
 //
 // 职责：视图注册表（统一协议 build/on_show/on_hide/refresh/on_reserve_key）；
 // bus_tick 30ms 拉快照层上报面（conn 事件抽取/任务 tick/sftp/shfs/fwd/agent 轮询/keepalive）；
 // render_flush ≥33ms 调当前视图 refresh；即时通道 gui.post（仅连接完成用——emit 唯一入口）；
 // 焦点锚点（程序化取消焦点无通道的落地面，ADR-5/G0 实测，spike4 补充：锚点 button 上
 // 空格/回车触发的是激活 click、Tab 移焦——其余键照旧落窗口 handler）；键盘路由分层
-// （保留键 → 当前视图 on_reserve_key → 透传编码）。
+// （保留键 → 当前视图 on_reserve_key → 透传编码）；file_dialog 串行队列（同一父窗口同时
+// 只允许一个在途请求，docs/02 §6）+ 测试注入模式（file_dialog 结果无库级注入通道——
+// docs/00 §4 N5，E2E「对话框注入」的落地面）。
 // 铁律（C8）：本模块全部函数只在主线程调用（mainloop 派发的 handler/定时器/post 回调）；
 // emit 任务里只许 gui.post。跨模块函数名 invoke（G0 实测可解析）。
 
@@ -25,6 +27,15 @@ var int STATUS_LBL = 0
 var int HINT_LBL = 0
 var int ANCHOR = 0
 var string ANCHOR_LABEL = `·`        // 常驻状态栏角落的近零尺寸可聚焦 button
+var int WINDOW = 0                   // 主窗口句柄（file_dialog 的父窗口，main 装配时登记）
+
+// file_dialog 串行队列（docs/02 §6：同一父窗口同时只允许一个在途请求）+ 测试注入模式
+var list FD_QUEUE = list_new()       // 待发请求 dict{cb,kind,multiple,location}
+var dict FD_REQ = dict_new()         // 在途请求
+var int FD_INFLIGHT = 0              // 在途请求 id（0 = 无）
+var int FD_NEXT_ID = 900000000       // 注入模式自造 id（与原生插件 id 空间隔离）
+var int FD_INJECT_MODE = 0           // 1 = 不调原生对话框，按 FD_INJECT_RESP 异步派发（E2E 对话框注入，N5）
+var dict FD_INJECT_RESP = dict_new() // 注入应答 {status, paths}
 
 // 即时通道 + 连接 worker（Shell main CONNECT_JOB 同款：worker 写共享 dict，post 回主线程）
 var dict CONNECT_JOB = dict_new()    // busy/done/res
@@ -103,13 +114,28 @@ function bus_set_anchor(w) :
     ANCHOR = w
 }
 
+function bus_set_window(w) :
+{
+    WINDOW = w
+}
+
+function bus_window() :
+{
+    return WINDOW
+}
+
 function bus_focus_anchor() :
 {
     // 「取消焦点」落地面（G0 实测 focus(窗口) 不清空）。锚点自身的空格/回车是激活事件、
     // Tab 移焦（spike4 实测）——其余键照常落窗口 handler。
+    // focus 可抛（锚点被挤成 0 宽/不可见时——G4 实测）：停车失败不致命，吞掉返回 0。
     if (ANCHOR != 0) {
-        gui.focus(ANCHOR)
-        return 1
+        try {
+            gui.focus(ANCHOR)
+            return 1
+        } catch (e) {
+            return 0
+        }
     }
     return 0
 }
@@ -119,6 +145,26 @@ function bus_set_callbacks(string connect_done_fn, string session_end_fn, string
     ON_CONNECT_DONE = connect_done_fn
     ON_SESSION_END = session_end_fn
     RESERVED_HANDLER = reserved_fn
+}
+
+// bus_connect_cfg_copy：在途/最近一次连接的 cfg 深拷贝（键逐拷，值为引用）。
+// main 用它回填 LAST_CFG（标题标签/重连/CLI forwards 注入）——不能直接返回 CONNECT_CFG：
+// bus_connect_async 会 dict_clear 它，别名会在重连时把 main 手里的 cfg 一起清空。
+function bus_connect_cfg_copy() :
+{
+    var dict out = dict_new()
+    if (dict_size(CONNECT_CFG) == 0) {
+        return out
+    }
+    // dict_keys 返回逗号分隔串（Tabby 语义）；cfg 键名不含逗号
+    var list klist = str_split(dict_keys(CONNECT_CFG), `,`)
+    var int i = 0
+    while (i < list_size(klist)) {
+        var string k = to_string(list_get(klist, i))
+        dict_set(out, k, dict_get(CONNECT_CFG, k))
+        i = i + 1
+    }
+    return out
 }
 
 function bus_set_data_fn(string fn) :
@@ -349,15 +395,13 @@ function bus_status_text() :
     }
     s = s + to_string(active) + ` 任务`
     if (active > 0 and speed_total > 0) {
-        s = s + ` · ` + tasks.tasks_one_decimal(speed_total, `B/s`)
+        // format_speed = 1024 进制一位小数带单位（tasks 快照口径）。G4 修：此前误用
+        // tasks_one_decimal(speed, `B/s`)——其第二参是数值除数非单位串，速度一旦 >0
+        // 即除串抛错（G2 无字节任务未暴露；G4 转发流量点亮后 bus_tick 每拍炸）。
+        s = s + ` · ` + tasks.format_speed(speed_total)
     }
-    var string hint = ``
-    if (HINT_LBL != 0) {
-        hint = gui.text(HINT_LBL)
-    }
-    if (str_len(hint) > 0) {
-        s = s + `   |   ` + hint
-    }
+    // hint 不并入状态文本：HINT_LBL 独立展示（G4 修——此前两处重复展示 hint，
+    // 长 hint 把状态栏撑满，pack 末位的焦点锚点被挤成 0 宽 → gui.focus 抛错）
     return s
 }
 
@@ -416,4 +460,144 @@ function bus_on_conn_event(ev) :
         return 1
     }
     return 0
+}
+
+// ==================== file_dialog 串行队列（docs/02 §6）+ 测试注入模式（N5）====================
+// 视图不直接调 gui.file_dialog：一律经 bus_file_dialog 排队（同一父窗口只允许一个在途请求）。
+// 结果事件由 main 的窗口 `file_dialog` handler 转 bus_on_file_dialog，按请求 id 关联后回调发起方。
+// 注入模式（bus_fd_inject_mode）：gui 库没有 file_dialog 结果的注入通道（docs/00 §4 N5），
+// E2E「对话框注入」在此落地——不调原生对话框，after(1) 异步派发 bus_fd_inject 预置的应答
+// （未预置 = cancel），代码路径与真对话框一致（同 id 关联、同回调、同排队语义）。
+
+// bus_file_dialog(cb, kind, multiple, location) → 1 已排队。cb 收事件 dict{status, paths, filter, id}。
+function bus_file_dialog(cb, kind, multiple, location) :
+{
+    var dict req = dict_new()
+    dict_set(req, `cb`, to_string(cb))
+    dict_set(req, `kind`, to_string(kind))
+    dict_set(req, `multiple`, to_bool(multiple))
+    dict_set(req, `location`, location)
+    list_push(FD_QUEUE, req)
+    bus_fd_pump()
+    return 1
+}
+
+function bus_fd_pump() :
+{
+    if (FD_INFLIGHT != 0 or list_size(FD_QUEUE) == 0) {
+        return 0
+    }
+    FD_REQ = list_get(FD_QUEUE, 0)
+    list_remove(FD_QUEUE, 0)
+    if (FD_INJECT_MODE == 1) {
+        FD_NEXT_ID = FD_NEXT_ID + 1
+        FD_INFLIGHT = FD_NEXT_ID
+        gui.after(1, `bus_fd_inject_fire`, 0)
+        return 1
+    }
+    var int rid = 0
+    try {
+        rid = gui.file_dialog(WINDOW, kind: to_string(dict_get(FD_REQ, `kind`)),
+            multiple: to_bool(dict_get(FD_REQ, `multiple`)), filters: null,
+            location: dict_get(FD_REQ, `location`))
+    } catch (e) {
+        rid = 0
+    }
+    if (rid > 0) {
+        FD_INFLIGHT = rid
+    } else {
+        // 原生对话框发起失败：异步派发 error（保持「回调总在后续 tick」的一致时序）
+        gui.after(1, `bus_fd_error_fire`, 0)
+    }
+    return 1
+}
+
+function bus_fd_inject_fire(arg) :
+{
+    var dict ev = dict_new()
+    dict_set(ev, `kind`, `file_dialog`)
+    dict_set(ev, `window`, WINDOW)
+    dict_set(ev, `id`, FD_INFLIGHT)
+    // 未预置应答 = cancel（注意：to_string(notfound) 给字面串而非空串，须先判类型）
+    var any stv = dict_get(FD_INJECT_RESP, `status`)
+    var string st = ``
+    if (type_of(stv) == `string`) {
+        st = to_string(stv)
+    }
+    if (st == ``) {
+        st = `cancel`
+    }
+    dict_set(ev, `status`, st)
+    var any paths = dict_get(FD_INJECT_RESP, `paths`)
+    if (type_of(paths) != `list`) {
+        paths = list_new()
+    }
+    dict_set(ev, `paths`, paths)
+    dict_set(ev, `filter`, -1)
+    dict_clear(FD_INJECT_RESP)
+    bus_fd_complete(ev)
+    return 1
+}
+
+function bus_fd_error_fire(arg) :
+{
+    var dict ev = dict_new()
+    dict_set(ev, `kind`, `file_dialog`)
+    dict_set(ev, `window`, WINDOW)
+    dict_set(ev, `id`, FD_INFLIGHT)
+    dict_set(ev, `status`, `error`)
+    dict_set(ev, `error`, `原生文件对话框不可用`)
+    dict_set(ev, `paths`, list_new())
+    dict_set(ev, `filter`, -1)
+    bus_fd_complete(ev)
+    return 1
+}
+
+// main 窗口 `file_dialog` 事件入口：按在途请求 id 关联（陈旧/外来 id 忽略）
+function bus_on_file_dialog(ev) :
+{
+    if (FD_INFLIGHT == 0) {
+        return 0
+    }
+    if (to_int(dict_get(ev, `id`)) != FD_INFLIGHT) {
+        return 0
+    }
+    bus_fd_complete(ev)
+    return 1
+}
+
+function bus_fd_complete(ev) :
+{
+    FD_INFLIGHT = 0
+    var string cb = to_string(dict_get(FD_REQ, `cb`))
+    FD_REQ = dict_new()
+    if (str_len(cb) > 0) {
+        var list a = list_new()
+        list_push(a, ev)
+        invoke(cb, a)
+    }
+    bus_fd_pump()
+    return 1
+}
+
+function bus_fd_busy() :
+{
+    if (FD_INFLIGHT != 0 or list_size(FD_QUEUE) > 0) {
+        return 1
+    }
+    return 0
+}
+
+// 测试钩子（E2E/离线 GUI 测试）：注入模式下请求不打原生对话框
+function bus_fd_inject_mode(flag) :
+{
+    FD_INJECT_MODE = to_int(flag)
+    return 1
+}
+
+// 预置下一次请求的应答：dict{status: `ok`/`cancel`/`error`, paths: list[string]}
+function bus_fd_inject(resp) :
+{
+    FD_INJECT_RESP = resp
+    return 1
 }
