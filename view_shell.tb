@@ -4,6 +4,11 @@
 // 色交换，bold→亮色映射，其余属性位只记录），光标 = 光标格反显 tag。回看+当前屏全量驻留
 // textarea（原生滚动条/滚轮）；滚动/IL/DL 的行位移经「行身份比对」捕获（vt 只报内容变化行，
 // 位移行靠身份不等触发重画；tag 随编辑平移由库保证）。
+// 对账（G8.3，打字闪烁/错乱/双光标不一致三症根治）：**caret ≡ vt 光标**恒同步——载体即
+// 输入面，打字落点必须就是光标格，否则落进尾空行/回看区/点击处（G8.1 尾空行在重画环外，
+// 残留与屏区回显成双份）；用户编辑的本地回显**留屏对账**（原生侧在 change handler 之前
+// 已渲染一帧，「留屏→擦除→等回显上屏」必然三段闪烁）：回显到达由脏行重画自然对账，
+// 远端不回显（sudo 族）grace 到期擦除；回看区/尾空行残留按区即擦。
 // 输入（实测矩阵 spikes/out/spike2_matrix.txt + spike4）：默认焦点在本 textarea（方案 A 免
 // 天线——真实打字以 change/select 呈现：打印字符/IME 上屏/粘贴 = change diff，Enter = change
 // 换行，退格删除 = change 删段，光标导航键（方向/Home/End/PgUp/PgDn）= select 位移解读；
@@ -49,6 +54,11 @@ var dict THEME = dict_new()
 var int TASK_ID = -1             // shell 会话输出 ring 日志（tasks，Shell 行为继承）
 var int BAD_COLOR_LOGGED = 0     // 颜色解析失败只打印一次诊断
 var int FOLLOW = 1               // 滚屏跟随：1=新输出滚到底；用户上滚看回看时置 0（docs/03 §1 回看滚动）
+var int EDIT_LO = -1             // 用户编辑落点行区间（textarea 绝对行；vs_on_change 置 → vs_refresh 消费）
+var int EDIT_HI = -1
+var dict GRACE_ROWS = dict_new() // 待回显确认的屏区行（相对屏区行号字符串 → 1）；到期未回显 → 重画擦残留
+var int GRACE_UNTIL = 0          // grace 截止（timestamp_ms；每次新编辑顺延）
+var int NAV_UNTIL = 0            // 导航键宽限截止：期内不把 caret 吸回 vt 光标（等回显先移动光标）
 
 // ==================== 装配（统一协议）====================
 
@@ -128,15 +138,18 @@ function vs_refresh() :
     var int nsc = list_size(screen)
     var int target = nsb + nsc
     var int changed = 0
+    var int struct_op = 0
     // 行数对齐：唯一合法增量 = 回看边界追加（ring 未满时 v_sb_push 追加；满时原位覆盖→身份变化）
     if (target != list_size(CACHE)) {
         var int delta = nsb - SB_VIEW
         if (delta > 0 and list_size(CACHE) == SB_VIEW + nsc) {
             vs_boundary_insert(sb, delta, nsb - delta)
             SB_VIEW = nsb
+            struct_op = 1
         } else {
             vs_full_rebuild(sb, screen)
             SB_VIEW = nsb
+            struct_op = 1
         }
         changed = 1
     }
@@ -146,6 +159,7 @@ function vs_refresh() :
     if (to_int(gui.line_count(W_AREA)) != target + 1) {
         vs_full_rebuild(sb, screen)
         SB_VIEW = nsb
+        struct_op = 1
         changed = 1
     }
     // 光标 tag 先摘（可能重画其所在行）
@@ -174,12 +188,83 @@ function vs_refresh() :
         }
         i = i + 1
     }
+    // 用户编辑对账（vs_on_change 置 EDIT 区间；本帧有结构变更 → 区间作废——行坐标已平移，
+    // 且结构变更必伴输出流动，脏区/身份比对自会兜底对账）。
+    if (EDIT_LO >= 0 and struct_op == 0) {
+        var int ei = EDIT_LO
+        while (ei <= EDIT_HI and ei < target) {
+            if (ei < SB_VIEW) {
+                // 回看区：历史行不该有用户残留 → 立即按 vt 真相重画擦除
+                vs_redraw_line(ei, list_get(sb, ei))
+                changed = 1
+            } else {
+                // 屏区：本地回显留屏（先擦后等回显 = 三段闪烁病根）→ 挂 grace 待对账
+                dict_set(GRACE_ROWS, to_string(ei - SB_VIEW), 1)
+                GRACE_UNTIL = timestamp_ms() + 1000
+            }
+            ei = ei + 1
+        }
+    }
+    EDIT_LO = -1
+    EDIT_HI = -1
+    // grace 对账：行本帧收到回显（进脏集 → 上面已按真相重画）→ 摘除；到期仍未回显
+    // （远端不回显：sudo/stty -echo 类）→ 按真相重画擦除——残留有界，不长驻屏。
+    if (dict_size(GRACE_ROWS) > 0) {
+        var int gnow = timestamp_ms()
+        var int sr = 0
+        while (sr < nsc) {
+            var string gk = to_string(sr)
+            if (dict_has(GRACE_ROWS, gk)) {
+                if (dict_has(dirtyset, gk)) {
+                    dict_remove(GRACE_ROWS, gk)
+                } else if (gnow >= GRACE_UNTIL) {
+                    vs_redraw_line(SB_VIEW + sr, list_get(screen, sr))
+                    dict_remove(GRACE_ROWS, gk)
+                    changed = 1
+                }
+            }
+            sr = sr + 1
+        }
+    }
+    // 尾空行不变量自愈：尾空行（第 target 行）恒空——caret 短暂落其上时打字残留（重画环
+    // 之外）在此即擦，「与屏区回显成双份」（G8.1 错乱病灶）不再驻留。
+    if (to_int(gui.line_count(W_AREA)) == target + 1) {
+        var any tline = gui.text_line(W_AREA, target)
+        if (type_of(tline) == `string`) {
+            if (str_byte_len(to_string(tline)) > 0) {
+                gui.text_delete(W_AREA, to_int(gui.text_index(W_AREA, target)), -1)
+            }
+        }
+    }
     // 光标 tag 重打（可见且在屏区内）
     var dict cur = vt.vt_cursor()
     CUR_T_ROW = to_int(dict_get(cur, `row`))
     CUR_T_COL = to_int(dict_get(cur, `col`))
     if (to_int(dict_get(cur, `visible`)) == 1 and CUR_T_ROW >= 0 and CUR_T_ROW < nsc) {
         vs_cursor_tag(SB_VIEW + CUR_T_ROW, CUR_T_COL)
+    }
+    // caret ≡ vt 光标（方案 A 命脉：载体即输入面，打字落点必须是光标格）。四种情况不吸：
+    // 导航宽限内（等回显先移动 vt 光标，防 caret 来回跳 + BASE 错乱）；本地回显未确认
+    // （grace 挂起——caret 领先 vt 光标，吸回会颠倒后续打字落点/顺序）；有选区（保拖选）；
+    // IME 组合中（caret 归输入法）。程序设 caret 原生不发事件（ec_select 纯状态），无反馈环。
+    var int cnow = timestamp_ms()
+    if (cnow >= NAV_UNTIL and dict_size(GRACE_ROWS) == 0 and CUR_T_ROW >= 0 and CUR_T_ROW < nsc) {
+        if (to_int(dict_get(cur, `visible`)) == 1) {
+            var int ss = to_int(gui.get(W_AREA, `sel_start`))
+            var int se = to_int(gui.get(W_AREA, `sel_end`))
+            var any pre = gui.get(W_AREA, `preedit`)
+            var int plen = 0
+            if (type_of(pre) == `string`) {
+                plen = str_len(to_string(pre))
+            }
+            if (ss == se and plen == 0) {
+                var list cell = vs_row_cell(list_get(screen, CUR_T_ROW), CUR_T_COL)
+                var int coff = to_int(gui.text_index(W_AREA, SB_VIEW + CUR_T_ROW)) + to_int(list_get(cell, 0))
+                if (to_int(gui.get(W_AREA, `caret`)) != coff) {
+                    gui.config(W_AREA, `caret`, coff)
+                }
+            }
+        }
     }
     // 标题（OSC 0/2 → 本页标签标题）
     var string t = vt.vt_title()
@@ -312,6 +397,10 @@ function vs_full_rebuild(list sb, list screen) :
         }
         i = i + 1
     }
+    // 重建 = set_text 真相覆盖 → 用户残留/grace 挂账一并作废
+    EDIT_LO = -1
+    EDIT_HI = -1
+    GRACE_ROWS = dict_new()
     return 1
 }
 
@@ -461,37 +550,47 @@ function resolve_color(int v, int bold, string which, dict osc) :
     return `#` + stream_to_hexstr(bs)
 }
 
+// 显示列 col → [行内字节偏移, 字节长]：列宽（acc）与字节偏移（bstart）分别累计；
+// m=1 单宽段每列 1 字节，m=0 宽/簇段整簇；空白区（col 超出行宽）→ [行尾, 0]。
+// 光标 tag 与 caret 同步共用此口径（vs_cursor_tag / vs_refresh）。
+function vs_row_cell(dict row, int col) :
+{
+    var list out = list_new()
+    var int acc = 0
+    var int bstart = 0
+    for each (r in dict_get(row, `runs`)) {
+        var int w = to_int(dict_get(r, `w`))
+        var int rbytes = str_byte_len(to_string(dict_get(r, `t`)))
+        if (col < acc + w) {
+            if (to_int(dict_get(r, `m`)) == 1) {
+                list_push(out, bstart + (col - acc))
+                list_push(out, 1)
+                return out
+            }
+            list_push(out, bstart)
+            list_push(out, rbytes)
+            return out
+        }
+        acc = acc + w
+        bstart = bstart + rbytes
+    }
+    list_push(out, bstart)
+    list_push(out, 0)
+    return out
+}
+
 function vs_cursor_tag(int line_idx, int col) :
 {
     if (line_idx < 0 or line_idx >= list_size(CACHE)) {
         return 0
     }
     var dict row = list_get(CACHE, line_idx)
-    // 光标格 = 第 col 显示列 → 行内字节偏移。列宽（acc）与字节偏移（bstart）分别累计；
-    // m=1 单宽段每列 1 字节，m=0 宽/簇段整簇高亮。
-    var int acc = 0
-    var int bstart = 0
-    var int boff = -1
-    var int blen = 1
-    for each (r in dict_get(row, `runs`)) {
-        var int w = to_int(dict_get(r, `w`))
-        var int rbytes = str_byte_len(to_string(dict_get(r, `t`)))
-        var int mflag = to_int(dict_get(r, `m`))
-        if (col < acc + w) {
-            if (mflag == 1) {
-                boff = bstart + (col - acc)
-                blen = 1
-            } else {
-                boff = bstart
-                blen = rbytes
-            }
-            break
-        }
-        acc = acc + w
-        bstart = bstart + rbytes
-    }
-    if (boff < 0) {
-        boff = bstart
+    // 光标格 = 第 col 显示列 → 行内字节偏移/长度（vs_row_cell 共用口径）
+    var list cell = vs_row_cell(row, col)
+    var int boff = to_int(list_get(cell, 0))
+    var int blen = to_int(list_get(cell, 1))
+    if (blen == 0) {
+        blen = 1
     }
     var dict osc = vt.vt_osc_colors()
     var int lstart = to_int(gui.text_index(W_AREA, line_idx))
@@ -572,9 +671,29 @@ function vs_on_change(ev) :
             conn.conn_send_data(str_replace_all(added, `\n`, `\r`))
         }
     }
-    // 用户编辑破坏 buffer 真相 → 全量自修（screen 行全标脏重画）；输入即回到实时跟随
+    // 对账策略（G8.3 闪烁根治）：不再 vt_request_redraw 整屏擦本地回显——原生侧按键处理
+    // 后、change handler 前已渲染一帧（gui_poll 内 render_dirty 先于事件返回），「留屏→
+    // 擦除→等回显重上屏」必然三段闪烁。现落点区间交 vs_refresh 分区对账：屏区留本地回显
+    // （回显到达由脏行重画自然对账，cur==want 零操作；不回显 grace 到期擦），回看区/尾空行
+    // 残留即擦。
+    var list elc = gui.text_linecol(W_AREA, to_int(gui.get(W_AREA, `caret`)))
+    var int eline = to_int(list_get(elc, 0))
+    EDIT_LO = BASE_LINE
+    EDIT_HI = BASE_LINE
+    if (eline < EDIT_LO) {
+        EDIT_LO = eline
+    }
+    if (eline > EDIT_HI) {
+        EDIT_HI = eline
+    }
+    if (EDIT_HI - EDIT_LO > 8) {
+        // 异常大区间（undo/怪异编辑）→ 退回全量自修旧口径（screen 行全标脏重画）
+        EDIT_LO = -1
+        EDIT_HI = -1
+        vt.vt_request_redraw()
+    }
+    // 输入即回到实时跟随
     FOLLOW = 1
-    vt.vt_request_redraw()
     vs_refresh()
     return 1
 }
@@ -628,6 +747,8 @@ function vs_on_select(ev) :
         var string b = vt.vt_encode_key(key, mods)
         if (str_len(b) > 0) {
             conn.conn_send_data(b)
+            // 导航宽限：250ms 内不把 caret 吸回 vt 光标——回显未到、光标未动，先吸会来回跳
+            NAV_UNTIL = timestamp_ms() + 250
         }
     }
     return 1
@@ -802,6 +923,11 @@ function vs_vt_init(int cols, int rows) :
     CACHE = list_new()
     RTAGS = list_new()
     SB_VIEW = 0
+    EDIT_LO = -1
+    EDIT_HI = -1
+    GRACE_ROWS = dict_new()
+    GRACE_UNTIL = 0
+    NAV_UNTIL = 0
     gui.set_text(W_AREA, ``)
     LAST_TEXT = ``
     return 1

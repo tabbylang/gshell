@@ -1051,6 +1051,22 @@ function step_shell() :
     }
     // 等远端 prompt（避免与登录输出/重画竞态——G2 settle 纪律）
     ck(`终端 prompt 就绪（value 含 $）`, poll_value(`textarea`, `terminal`, `$`, 20000))
+    // G8.3 回归锁：caret ≡ vt 光标同步——打字中途（未按 Enter）注入落点就在提示符行，
+    // value 里 typed 文本恰一份。修复前：set_text 后 caret 落文末 = 尾空行（G8.1 不变量，
+    // 在重画环之外），typed 文本与远端回显成双份（真机三症「错乱」病灶）→ 本断言判红。
+    ac_sync()
+    sleep(500)
+    ac_act(ta, `type`, `echo G7MID$((1*9))`, ``)
+    ac_sync()
+    sleep(600)
+    var dict mc = dict_new()
+    dict_set(mc, `kind`, `textarea`)
+    dict_set(mc, `name`, `terminal`)
+    var string vmid = node_str(first_node(mc), `value`)
+    var int hits = list_size(str_split(vmid, `echo G7MID$((1*9))`)) - 1
+    ck(`打字中途 value 恰一份（caret 落点=提示符行，无双份残留）`, to_int(hits == 1))
+    ac_act(ta, `key`, `Return`, ``)
+    ck(`mid-typing 命令远端执行回显（G7MID9）`, poll_value(`textarea`, `terminal`, `G7MID9`, 20000))
     // 往返证明：算术展开输出串不出现在输入回显里（e2e G2 同款）
     shell_type(`echo G7J$((6*7))`)
     ck(`echo 命令 → 远端执行回显（G7J42）`, poll_value(`textarea`, `terminal`, `G7J42`, 20000))
