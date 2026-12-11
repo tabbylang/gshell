@@ -111,7 +111,7 @@ on_reserve_key(key,mods) // 全局保留键命中时路由到此；返回 1=已�
 
 - 主题跟随系统亮/暗（库默认），`gui.theme(accent:…)` 允许品牌微调；亮暗切换即时生效（库保证）。**G6 实装**：视图菜单「主题 → 跟随系统/亮色/暗色」运行期切换（`gui.theme(dark: null/false/true)`，即时生效）+ 持久化 `~/.myssh/gui.json` 的 `theme` 键（读改写，保留其它键）；启动时窗口创建前应用（避免首帧闪变）。
 - **`~/.myssh/gui.json`（G6，GUI 层自有文件——不入 config 快照，快照 defaults 未知字段会告警）**：`{"theme":"system|light|dark", "font_size":6..96, "accent":"#rrggbb", "fonts":["path.ttf",…]}`。`font_size/accent` 经 `gui.theme`（改了会重排，库行为）；`fonts` 逐个 `gui.font_add` 追加链尾 = **G0 尖峰①结论的组合字体入口**（「拉丁+CJK 宽度比匹配」的字体文件放这里即参与回退链，消除混合行列漂移；等宽链首仍由 `TABBY_GUI_FONT` 部署侧决定，运行期不可改）；缺失字体文件跳过并告警不崩。启动应用仅一次；运行期菜单只暴露 theme（font_size/accent/fonts 改文件后重启生效）。
-- **字体**：UI 用库默认链（Inter + 系统 CJK）；终端区等宽按 G0 尖峰①实测落定（见 [01](01-终端仿真层设计.md) §8：ASCII 网格达标、CJK 按码点宽不达网格）——部署侧按平台清单把等宽字体顶到链首（`TABBY_GUI_FONT`：Windows `consolas.ttf;cascadia.ttf`、Linux `DejaVuSansMono.ttf;NotoSansMonoCJKsc`、macOS `SF Mono`，`font_add`/`font_add_data` 追加通道实测可用），G7 打包固化平台清单。
+- **字体**：UI 用库默认链（Inter + 系统 CJK）；终端区等宽按 G0 尖峰①实测落定（见 [01](01-终端仿真层设计.md) §8：ASCII 网格达标、CJK 按码点宽不达网格）——部署侧按平台清单把等宽字体顶到链首（`TABBY_GUI_FONT`：Windows `consola.ttf;CascadiaMono.ttf`、Linux `DejaVuSansMono.ttf;NotoSansMonoCJKsc`、macOS `SF Mono`，`font_add`/`font_add_data` 追加通道实测可用）。**G8 固化落地：启动器 `gshell.bat`/`gshell.sh`**（候选共用件 `tools/mono_font.sh`，用户已设 `TABBY_GUI_FONT` 永远优先；regress/release_check 同源钉链首）——链首只能进程启动时钉（gui 插件加载期读一次 env，运行期无 API 可改），绕过启动器直跑 vm 回比例 Inter 链首：Shell/Files 按字符数补白像素不对齐（spike1 ①），启动控制台告警 + selfcheck 等宽项 FAIL + 关于对话框同判定（`main_mono_head_ok`）。
 - DPI 全逻辑像素，跨缩放显示器自动重排（库保证）；字号变更后各视图按度量重算格数（[01](01-终端仿真层设计.md) §9）。
 
 ## 8. 自动化与测试钩子

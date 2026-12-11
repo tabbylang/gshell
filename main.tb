@@ -122,6 +122,17 @@ function cond_has(string what, string needle) :
     return d
 }
 
+// 等宽链首判定（G8）：gui.info().fonts 链首 == 内置 Inter ⇔ 启动时没钉 TABBY_GUI_FONT
+// （插件加载期读一次 env，运行期无 API 可改——stdlib/gui.md「字体」节）。比例链首下
+// Shell/Files 的按字符数补白像素不对齐（spike1 ① 实测）；gshell.bat/gshell.sh 启动器
+// 按平台清单钉链首，本判定给自检/关于/启动警告三处复用。
+function main_mono_head_ok() :
+{
+    var any fonts = dict_get(gui.info(), `fonts`)
+    if (type_of(fonts) != `list` or list_size(fonts) == 0) { return 0 }
+    return str_find(to_string(list_get(fonts, 0)), `<builtin>/Inter`) != 0
+}
+
 // ==================== 装配 ====================
 
 function build_status_bar() :
@@ -734,6 +745,12 @@ function mn_about(ev) :
     var any fonts = dict_get(gi, `fonts`)
     if (type_of(fonts) == `list`) {
         list_push(DLG_LINES, `字体链（` + to_string(list_size(fonts)) + `）：` + to_string(fonts))
+        // G8：链首等宽判定——比例链首（未钉 TABBY_GUI_FONT）下 Shell/Files 列错位
+        if (main_mono_head_ok() == 1) {
+            list_push(DLG_LINES, `等宽链首：已钉（gshell 启动器 / TABBY_GUI_FONT）`)
+        } else {
+            list_push(DLG_LINES, `等宽链首：未钉——Shell/Files 列将错位；经 gshell.bat/gshell.sh 启动或设 TABBY_GUI_FONT 后重启`)
+        }
     }
     list_push(DLG_LINES, ``)
     list_push(DLG_LINES, `主题：` + main_theme_label(THEME_MODE) + `（视图菜单可切换；配置文件 ` + main_gui_cfg_path() + `）`)
@@ -1072,6 +1089,8 @@ function run_selfcheck() :
     var stream png = gui.snapshot(W)
     ck(`snapshot 出 PNG`, stream_size(png) > 100 and stream_get(png, 1) == 80 and stream_get(png, 2) == 78 and stream_get(png, 3) == 71)
     file_write_stream(`spikes/out/gshell_g0.png`, png)
+    // G8：等宽链首（未钉 → Shell/Files 列错位；启动器/环境变量钉，运行期改不了）
+    ck(`等宽链首已钉（TABBY_GUI_FONT / gshell 启动器）`, main_mono_head_ok())
     print(``)
     print(`gshell 自检小结: PASS=` + to_string(PASS) + ` FAIL=` + to_string(FAIL))
 }
@@ -3471,6 +3490,13 @@ gui.on(W, `resize`, `main_on_resize`)
 gui.on(W, `file_dialog`, `main_on_file_dialog`)
 gui.on(W, `close`, `main_on_close`)
 build_menus()
+
+// G8 启动警告：比例链首（gui 插件加载期读 env，运行期救不回）→ 控制台 + 首帧 hint 提示
+// 走启动器/设 TABBY_GUI_FONT；自检与关于对话框同判定复用 main_mono_head_ok。
+if (main_mono_head_ok() == 0) {
+    print(`gshell: 警告: 等宽字体未钉链首（链首为内置比例 Inter），Shell/Files 列将错位——经 gshell.bat/gshell.sh 启动，或设 TABBY_GUI_FONT=<等宽字体路径> 后重启`)
+    gui_bus.bus_set_hint(`等宽未钉链首：列错位风险——见帮助→关于 / 控制台警告`)
+}
 
 // 初始页：无参=登录页（ADR-4）；`main`/`selfcheck`/`g4check`/`g5check` 直接主页形态
 var int START_MAIN = 0

@@ -46,5 +46,5 @@ echo "[3/3] 打包 ..."
 echo ""
 echo "=== Build complete ==="
 ls -1 "$HERE"/*.t
-echo "运行:  $TABBY_BIN/vm$EXE gshell_com.tabbyprojects.gshell_0.1.0.t [user@server]"
+echo "运行:  bash gshell.sh [user@server]   （启动器钉等宽链首；直跑 vm 见 README「运行」注）"
 echo "验收:  bash tools/release_check.sh"

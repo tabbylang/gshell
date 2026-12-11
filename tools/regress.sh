@@ -39,6 +39,10 @@ esac
 VM="$TABBY_BIN/vm$EXE"
 OUT=/tmp/gshell_regress_out.txt
 
+# G8：等宽链首钉住（selfcheck 等宽项 + GUI 截图对齐的前提）；用户已设 TABBY_GUI_FONT 优先
+. "$ROOT/tools/mono_font.sh"
+export TABBY_GUI_FONT="${TABBY_GUI_FONT:-$MONO_FONT}"
+
 PASS_SUITES=0
 FAIL_SUITES=0
 SKIP_SUITES=0

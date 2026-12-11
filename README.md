@@ -53,12 +53,19 @@ bash tools/release_check.sh
 ## 运行
 
 ```bash
-vm gshell_com.tabbyprojects.gshell_0.1.0.t                  # 无参 → 图形登录页
-vm gshell_com.tabbyprojects.gshell_0.1.0.t ubuntu           # config 别名直连
-vm gshell_com.tabbyprojects.gshell_0.1.0.t user@host -p 2222 -i ~/.ssh/id_ed25519
-vm gshell_com.tabbyprojects.gshell_0.1.0.t user@host -L 8080:localhost:80 -D 1080
-vm main.tb …                                                # 开发态直跑源码（等价）
+bash gshell.sh                                   # 启动器（推荐）：钉等宽链首 + 产物/源码自适应
+bash gshell.sh ubuntu                            # config 别名直连
+bash gshell.sh user@host -p 2222 -i ~/.ssh/id_ed25519
+bash gshell.sh user@host -L 8080:localhost:80 -D 1080
+gshell.bat …                                     # Windows 等价启动器
+vm gshell_com.tabbyprojects.gshell_0.1.0.t …     # 直跑产物（不经启动器：等宽链首未钉，见下）
+vm main.tb …                                     # 开发态直跑源码（等价）
 ```
+
+> **等宽链首**：Shell/Files 的列对齐依赖回退链首为等宽字体；链首只能由 `TABBY_GUI_FONT`
+> 在进程启动时钉（gui 插件加载期读一次 env，运行期不可改）。启动器按平台候选清单自动钉
+> （`tools/mono_font.sh`；用户已设 `TABBY_GUI_FONT` 优先）。绕过启动器直跑 vm 会回到内置
+> 比例 Inter 链首 → 列错位：启动时控制台告警、自检报等宽 FAIL、关于对话框同判定提示。
 
 | 参数 | 说明 |
 |---|---|
@@ -76,7 +83,7 @@ vm main.tb …                                                # 开发态直跑�
 
 | 变量 | 作用 |
 |---|---|
-| `TABBY_GUI_FONT` | 等宽字体链首（部署侧决定，运行期不可改；缺省 consola/cascadia 族） |
+| `TABBY_GUI_FONT` | 等宽字体链首（gui 插件加载期读一次 env，运行期不可改；启动器按 `tools/mono_font.sh` 候选自动钉，用户显式设置优先） |
 | `TABBY_BIN` | 工具链 `bin/` 目录（原生插件与标准库解析） |
 | `SDL_VIDEO_DRIVER=offscreen` | 无显示运行（测试/CI；配合 `--gui-automation`） |
 
@@ -130,7 +137,7 @@ vm main.tb …                                                # 开发态直跑�
 | 平台 | 状态 | 说明 |
 |---|---|---|
 | Windows x64 | **主验证平台**（G0–G7 全程） | gui 插件原生支持，无需另装任何东西 |
-| Linux x86-64（X11/Wayland） | **WSL2 实测通过**（G7）：原生 cl/mk 构建、offscreen selfcheck 18/18 + g6check 38/38、WSLg 桌面冒烟（x11/opengl/SDL 3.4.20 真窗+snapshot）、Windows 构建的 `.t` 直跑 | 运行需显示库与 CJK 字体（见 tabby skill `stdlib/gui.md` 安装表）；`gui.so` 静态链 SDL3，无额外动态依赖 |
+| Linux x86-64（X11/Wayland） | **WSL2 实测通过**（G7）：原生 cl/mk 构建、offscreen selfcheck 19/19 + g6check 38/38、WSLg 桌面冒烟（x11/opengl/SDL 3.4.20 真窗+snapshot）、Windows 构建的 `.t` 直跑 | 运行需显示库与 CJK 字体（见 tabby skill `stdlib/gui.md` 安装表）；`gui.so` 静态链 SDL3，无额外动态依赖 |
 | macOS | 随工具链（未实测） | gui 插件 Cocoa+Metal 原生支持，Retina 2x；`.t` 平台无关，构建产物直接可跑 |
 
 ## 测试
