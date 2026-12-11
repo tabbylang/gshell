@@ -17,7 +17,7 @@ echo Packaging...
 echo.
 echo === Build complete ===
 dir /b "%PROJECT_DIR%*.t"
-echo Run with: "%TABBY_BIN%\vm.exe" gshell_com.tabbyprojects.gshell_0.1.0.t [user@server]
+echo Run with: gshell.bat [user@server]   (启动器钉等宽链首；直跑 vm 见 README「运行」注)
 echo Verify:   bash tools\release_check.sh
 goto :eof
 
