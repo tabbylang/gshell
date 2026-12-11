@@ -34,6 +34,9 @@
 //   G6 离线：   SDL_VIDEO_DRIVER=offscreen vm main.tb g6check   （登录页全功能/主题/关窗确认）
 //   G6 E2E：    SDL_VIDEO_DRIVER=offscreen vm main.tb e2eg6 <host> <port> <user> <pw|私钥路径> [-w]
 //              （真机 sshd：别名直连/CLI 全字段对拍/新建删除全流程/主题/关窗确认；golden g6_golden/）
+//   G7 剧本：   vm testcase/g7_journey.tb <host> <port> <user> <pw|私钥路径> [-w]
+//              （外部 automation 协议驱动：起程→连→跑命令→files 下载→tasks→截屏；
+//               应用侧武装 = `vm --gui-automation gshellj main.tb journey <落盘目录> [config路径]`）
 //   直连：      vm main.tb user@host -p 2222 -i keyfile --config path …（Shell config 快照）
 
 use gui
@@ -132,8 +135,10 @@ function build_status_bar() :
     gui.describe(ANCHOR, name: `focus-anchor`, hint: `各视图统一焦点停靠点（取消焦点无通道的落地）`)
     gui.pack(ANCHOR, side: `right`, padx: 2)
     HINT_LBL = gui.label(bar, ``)
+    gui.describe(HINT_LBL, hint: `当前页快捷键提示`)
     gui.pack(HINT_LBL, side: `right`, padx: 8)
     STATUS_LBL = gui.label(bar, `● 未连接`)
+    gui.describe(STATUS_LBL, hint: `连接态/RTT/任务/速度 状态栏`)
     gui.pack(STATUS_LBL, side: `left`, padx: 8, pady: 4)
 }
 
@@ -699,6 +704,7 @@ function mn_dlg_build(d) :
     gui.pack(bok, side: `right`, padx: 8, pady: 6)
     gui.pack(brow, side: `bottom`, fill: `x`)
     var int ta = gui.textarea(d, text: content, width: 68, height: 16, wrap: `word`, readonly: true, scrollbar: true)
+    gui.describe(ta, name: `dialog text`, hint: `自检/关于 结果文本（只读）`)
     gui.pack(ta, fill: `both`, expand: true, padx: 8, pady: 8)
     return 1
 }
@@ -3105,13 +3111,15 @@ function run_g6check() :
     g4_settle(250)
     var dict cc = gui_bus.bus_connect_cfg_copy()
     ck(`口令补全：连接携带口令 + 别名原字段（port/alias）`, to_string(dict_get(cc, `password`)) == `pw123` and to_int(dict_get(cc, `port`)) == 2201 and to_string(dict_get(cc, `alias`)) == `alpha`)
-    ck(`离线连接失败 → 停留登录页 + hint`, e2e_wait_hint(`连接失败`, 20) and MODE == 0)
+    // 离线失败等待窗 30s：WSL2 localhost 转发会拦截闭环端口的 connect（G7 实测：拒绝
+    // 也要 ~2s，偶发 SYN 黑洞走 Windows ~21s 重试）——窗口须盖过 OS connect 超时上界
+    ck(`离线连接失败 → 停留登录页 + hint`, e2e_wait_hint(`连接失败`, 30) and MODE == 0)
     // 有口令别名双击 → 直连（无待决）
     gui_bus.bus_set_hint(``)
     gui.act(CL, `doubleclick`, g4_find_row(CL, `beta`))
     g4_settle(150)
     ck(`有口令别名：双击直连（无待决）`, connmgr.cm_has_pending() == 0)
-    ck(`离线连接失败（beta）→ 停留登录页`, e2e_wait_hint(`连接失败`, 20) and MODE == 0)
+    ck(`离线连接失败（beta）→ 停留登录页`, e2e_wait_hint(`连接失败`, 30) and MODE == 0)
     // —— 直输目标路径（user@host[:port] + 口令框 → 连接按钮；act set_text 触发 change
     //    清待决，e2efiles 登录路径同款）——
     gui_bus.bus_set_hint(``)
@@ -3122,7 +3130,7 @@ function run_g6check() :
     var dict cd = gui_bus.bus_connect_cfg_copy()
     ck(`直输目标：解析 user@host:port + 口令`, to_string(dict_get(cd, `user`)) == `gautotest` and to_string(dict_get(cd, `host`)) == `127.0.0.1` and to_int(dict_get(cd, `port`)) == 2203 and to_string(dict_get(cd, `password`)) == `directpw`)
     ck(`直输编辑 → 待决已清`, connmgr.cm_has_pending() == 0)
-    ck(`直输离线连接失败 → 停留登录页`, e2e_wait_hint(`连接失败`, 20) and MODE == 0)
+    ck(`直输离线连接失败 → 停留登录页`, e2e_wait_hint(`连接失败`, 30) and MODE == 0)
     // —— 主题：三态切换（即时生效像素差异）+ gui.json 持久化 + 启动应用 ——
     main_set_theme(`light`)
     g4_settle(300)
@@ -3400,7 +3408,28 @@ if (MODE_ARG == `--selftest`) {
 
 plugin_load(`json`)
 
-if (MODE_ARG != `e2e` and MODE_ARG != `e2eg4` and MODE_ARG != `e2efiles` and MODE_ARG != `e2eg5` and MODE_ARG != `e2eg6`) {
+// G7 journey 模式：外部 automation 协议剧本（testcase/g7_journey.tb）的应用侧武装——
+// ① file_dialog 注入自动应答（外部客户端无法逐次预置，bus_fd_inject_auto：save 收
+//    建议名落指定目录）② 亮色主题钉住（临时 gui.json 覆盖，golden 截图确定性，不碰
+//    真 ~/.myssh）③ 可选 --config 等价的临时 config 路径（剧本建别名不污染真配置）。
+// 其余与无参启动完全同路：登录页 → 客户端经协议驱动全流程。
+if (MODE_ARG == `journey`) {
+    var string JDIR = `testcase/g7_dl`
+    if (list_size(ARGS) > 1) {
+        JDIR = to_string(list_get(ARGS, 1))
+    }
+    dir_create(JDIR)
+    gui_bus.bus_fd_inject_mode(1)
+    gui_bus.bus_fd_inject_auto(1, ef_abs(JDIR))
+    if (list_size(ARGS) > 2) {
+        connmgr.cm_set_cfg_path(config.config_expand(to_string(list_get(ARGS, 2))))
+    }
+    dir_create(`testcase/g7_tmp`)
+    file_write(ef_abs(`testcase/g7_tmp/gui.json`), `{"theme":"light"}`)
+    main_gui_cfg_set_path(ef_abs(`testcase/g7_tmp/gui.json`))
+}
+
+if (MODE_ARG != `e2e` and MODE_ARG != `e2eg4` and MODE_ARG != `e2efiles` and MODE_ARG != `e2eg5` and MODE_ARG != `e2eg6` and MODE_ARG != `journey`) {
     try {
         CLI = config.config_parse_cli(ARGS)
     } catch (e) {

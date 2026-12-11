@@ -69,7 +69,9 @@ function vs_build(page_frame) :
     gui.pack(W_AREA, fill: `both`, expand: true)
     // 度量探针：宽 100/2 字符（place 出画面、用请求尺寸 → Δw/98 = 字符宽）
     W_PROBE1 = gui.textarea(PAGE, text: ``, width: 100, height: 1, wrap: `none`, scrollbar: false)
+    gui.describe(W_PROBE1, name: `terminal probe wide`, hint: `字体度量探针（100 字符宽，place 出画面，勿动）`)
     W_PROBE2 = gui.textarea(PAGE, text: ``, width: 2, height: 1, wrap: `none`, scrollbar: false)
+    gui.describe(W_PROBE2, name: `terminal probe narrow`, hint: `字体度量探针（2 字符宽，place 出画面，勿动）`)
     gui.place(W_PROBE1, x: -4000, y: -4000)
     gui.place(W_PROBE2, x: -4200, y: -4200)
     THEME = gui.theme()

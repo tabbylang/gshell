@@ -36,6 +36,9 @@ var int FD_INFLIGHT = 0              // 在途请求 id（0 = 无）
 var int FD_NEXT_ID = 900000000       // 注入模式自造 id（与原生插件 id 空间隔离）
 var int FD_INJECT_MODE = 0           // 1 = 不调原生对话框，按 FD_INJECT_RESP 异步派发（E2E 对话框注入，N5）
 var dict FD_INJECT_RESP = dict_new() // 注入应答 {status, paths}
+var int FD_INJECT_AUTO = 0           // 1 = 无预置应答时按请求自动应答（G7 journey：外部协议驱动，
+                                     //     客户端无法逐次预置——save 收建议名落 FD_AUTO_DIR，folder 收 FD_AUTO_DIR）
+var string FD_AUTO_DIR = ``          // 自动应答的落盘目录（绝对路径）
 
 // 即时通道 + 连接 worker（Shell main CONNECT_JOB 同款：worker 写共享 dict，post 回主线程）
 var dict CONNECT_JOB = dict_new()    // busy/done/res
@@ -673,14 +676,24 @@ function bus_fd_inject_fire(arg) :
     if (type_of(stv) == `string`) {
         st = to_string(stv)
     }
-    if (st == ``) {
-        st = `cancel`
-    }
-    dict_set(ev, `status`, st)
     var any paths = dict_get(FD_INJECT_RESP, `paths`)
     if (type_of(paths) != `list`) {
         paths = list_new()
     }
+    if (st == ``) {
+        if (FD_INJECT_AUTO == 1) {
+            // 自动应答（G7 journey：外部协议驱动无法逐次预置）——按在途请求生成
+            paths = bus_fd_auto_paths()
+            if (list_size(paths) > 0) {
+                st = `ok`
+            } else {
+                st = `cancel`
+            }
+        } else {
+            st = `cancel`
+        }
+    }
+    dict_set(ev, `status`, st)
     dict_set(ev, `paths`, paths)
     dict_set(ev, `filter`, -1)
     dict_clear(FD_INJECT_RESP)
@@ -749,4 +762,66 @@ function bus_fd_inject(resp) :
 {
     FD_INJECT_RESP = resp
     return 1
+}
+
+// G7 journey 钩子：注入模式下**无预置应答**时按在途请求自动应答——外部 automation
+// 协议驱动的剧本无法像进程内 E2E 那样逐次 bus_fd_inject 预置。语义：save = 保留
+// 建议文件名、目录换成 dir；folder = dir 本身；open = cancel（剧本不用上传）。
+function bus_fd_inject_auto(flag, dir) :
+{
+    FD_INJECT_AUTO = to_int(flag)
+    FD_AUTO_DIR = to_string(dir)
+    return 1
+}
+
+function bus_fd_basename(p) :
+{
+    var string s = to_string(p)
+    var int i = str_len(s) - 1
+    while (i >= 0) {
+        var string c = str_char_at(s, i)
+        if (c == `/` or c == `\\`) {
+            return str_sub(s, i + 1, str_len(s) - i - 1)
+        }
+        i = i - 1
+    }
+    return s
+}
+
+function bus_fd_join(base, name) :
+{
+    var string b = to_string(base)
+    if (str_len(b) == 0) {
+        return to_string(name)
+    }
+    var string last = str_char_at(b, str_len(b) - 1)
+    if (last == `/` or last == `\\`) {
+        return b + to_string(name)
+    }
+    return b + `/` + to_string(name)
+}
+
+function bus_fd_auto_paths() :
+{
+    var list out = list_new()
+    var string kind = to_string(dict_get(FD_REQ, `kind`))
+    var any loc = dict_get(FD_REQ, `location`)
+    var string locs = ``
+    if (type_of(loc) == `string`) {
+        locs = to_string(loc)
+    }
+    if (kind == `save`) {
+        var string nm = bus_fd_basename(locs)
+        if (nm != ``) {
+            list_push(out, bus_fd_join(FD_AUTO_DIR, nm))
+        }
+        return out
+    }
+    if (kind == `folder`) {
+        if (FD_AUTO_DIR != ``) {
+            list_push(out, FD_AUTO_DIR)
+        }
+        return out
+    }
+    return out
 }

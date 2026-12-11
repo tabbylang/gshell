@@ -116,8 +116,10 @@ on_reserve_key(key,mods) // 全局保留键命中时路由到此；返回 1=已�
 
 ## 8. 自动化与测试钩子
 
-- 运行：`vm --gui-automation gshell <产物>`（或 `.tb` 直跑模式）——gui 库自动起 IPC 监听 + token 文件；`--deny ipc`/`json` 插件缺席时自动降级关闭（库行为）。**本项目不为此写代码**，纪律只有两条：① 所有输入控件 `describe` 命名；② 所有破坏性动作（断开/删除/终止/应用）可经 automation `act` 触发（即必须是真按钮/列表项，不得只绑键盘）。
-- E2E（G7）：offscreen 模式 + automation 协议（`find/wait/act/sync/screenshot`）+ golden 截图比对；进程内测试直接用库的 `tree/act/inject/snapshot`。
+- 运行：`vm --gui-automation gshell <产物>`（或 `.tb` 直跑模式）——gui 库自动起 IPC 监听 + token 文件；`--deny ipc`/`json` 插件缺席时自动降级关闭（库行为）。**协议本身项目侧零代码**，纪律两条：① 所有输入控件 `describe` 命名；② 所有破坏性动作（断开/删除/终止/应用）可经 automation `act` 触发（即必须是真按钮/列表项，不得只绑键盘）。
+- **命名普查落定（G7，`tools/describe_census.py` 双规则门禁，166 控件全绿）**：纪律①按实测细化为二分口径——**输入件**（entry/textarea/listbox/tableview/combobox/slider，树节点带 `value`/`items`）必须 `describe(name:)`；**动态文字的 label/button 只可 `describe(hint:)`**——文字型节点无 `value` 字段，name 槽被占后 `set_text` 的活文字对自动化树不可见（缺口 N7），name 槽必须留给可见文字（协议侧 `find contains` 直达状态文本，状态栏/消息/计数全靠这条读）。静态文字按钮可自由命名。普查即回归门禁：违规（缺名/遮蔽）退出码非零。
+- E2E（G7 已交付）：外部协议剧本 `testcase/g7_journey.tb`（spawn `--gui-automation` 实例 → ND-JSON hello/find/wait/act/screenshot/sync 驱动全流程 + `gui_mcp.t` MCP 路径验证）；进程内测试直接用库的 `tree/act/inject/snapshot`（e2e* 各套）。golden 口径：未连接态截图 sha 逐字节；连接态用 canonical 树文本（RTT/速度归一）+ 截图参考产物——状态栏 RTT 数字跨运行漂移，不做像素基线（G3「易变列不入基线」同款裁决）。
+- 剧本实测纪律（G7，回写自 journey 调试）：**act `type` 的文本不要带 `\n`**——文本经 change 路径 `\n→\r` 直发、type 的 Return 键再发一个 `\r`，远端双执行；文本与 Return 分两步（e2e_type/e2e_enter 同款）。**注入前必 settle**（sync + 数百 ms）——poll 命中瞬间可能正在 render_flush，立刻注入撞重画会丢显示行（G2 限制①在协议侧的复现：vt 屏正确、textarea 显示面丢行，而树 `value` 读的正是显示面）。
 - `gui.info()` 的 `paint_ms/event_ms` 进 perf 冒烟报表（性能预算：[01](01-终端仿真层设计.md) §8 帧节流下 handler P95 < 5ms）。
 
 ## 9. 语言铁律映射（GUI 层特有部分）

@@ -1,0 +1,24 @@
+window name=gshell — gautotest@127.0.0.1
+  frame
+    button name=focus-anchor desc=各视图统一焦点停靠点（取消焦点无通道的落地）
+    label name=选中即日志尾随 · 终止/清理/新建远端命令=工具条 · r/F5 清理历史 desc=当前页快捷键提示
+    label name=● 已连接 · <N>ms   |   1 任务 desc=连接态/RTT/任务/速度 状态栏
+  frame
+    tabs
+      frame name=Tasks
+        frame
+          button name=tasks kill desc=终止所选任务（页内确认；按任务族派发取消）
+          button name=tasks prune desc=tasks_prune_done(100)：清理超额历史（r/F5 等价）
+          button name=tasks newcmd desc=经 agent 后台执行完整命令行（需 agent 就绪，G5 部署）
+          label name=任务（1 活动 / 2 完成） desc=任务计数（活动/总数）
+        frame
+          frame
+            label desc=操作结果/错误消息
+        frame
+          listbox name=tasks list desc=任务注册表快照（#id 类型 状态 进度 速度 标题）；选中即右侧日志尾随 count=3
+            - #1  会话  活动  <spd>  gautotest@127.0.0.1
+            - #2  上传  完成  .myssh-agent/agent.sh
+            - #3  下载  完成  D:\GitHub\Tabby-Projects\gshell/testcase/g7_dl/g7_journey.txt
+          frame
+            label name=日志尾随 — 任务 #3（下载 D:\GitHub\Tabby-Projects\gshell/testcase/g7_dl/g7_journey.txt），最近 1 行 desc=日志尾随标题（选中任务 + 行数）
+            textarea name=tasks log desc=所选任务环形日志（最近 200 行，自动尾随，只读可复制） lines=1

@@ -538,7 +538,7 @@ function vf_build(page_frame) :
     gui.pack(W_STATE, side: `top`, fill: `x`, padx: 8, pady: 2)
     W_CONFIRM = gui.frame(W_STATE)
     W_CONFIRM_TXT = gui.label(W_CONFIRM, ``)
-    gui.describe(W_CONFIRM_TXT, name: `files-confirm-text`)
+    gui.describe(W_CONFIRM_TXT, hint: `删除/操作确认文案`)
     gui.pack(W_CONFIRM_TXT, side: `left`, padx: 4)
     W_CONFIRM_YES = gui.button(W_CONFIRM, `确认`, command: `vf_confirm_yes`)
     gui.describe(W_CONFIRM_YES, name: `files-confirm-yes`)
@@ -548,7 +548,7 @@ function vf_build(page_frame) :
     gui.pack(W_CONFIRM_NO, side: `left`)
     W_INPUT = gui.frame(W_STATE)
     W_INPUT_PROMPT = gui.label(W_INPUT, ``)
-    gui.describe(W_INPUT_PROMPT, name: `files-input-prompt`)
+    gui.describe(W_INPUT_PROMPT, hint: `输入态提示（新建目录/重命名）`)
     gui.pack(W_INPUT_PROMPT, side: `left`, padx: 4)
     W_INPUT_ENTRY = gui.entry(W_INPUT, text: ``, width: 30, command: `vf_input_ok`)
     gui.describe(W_INPUT_ENTRY, name: `files-input-entry`)
@@ -561,7 +561,7 @@ function vf_build(page_frame) :
     gui.pack(W_INPUT_CANCEL, side: `left`)
     // 消息行
     W_MSG = gui.label(PAGE, ``)
-    gui.describe(W_MSG, name: `files-msg`, hint: `操作结果/错误消息`)
+    gui.describe(W_MSG, hint: `操作结果/错误消息`)
     gui.pack(W_MSG, side: `top`, fill: `x`, padx: 8, pady: 2)
     BUILT = 1
     return PAGE

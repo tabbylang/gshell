@@ -1,0 +1,40 @@
+// spike5_linux_desktop.tb — G7 Linux 桌面实测探针（docs/04 G7「Linux 桌面实测」）
+// 在 WSLg（或任意 X11/Wayland 桌面）下**不设** SDL_VIDEO_DRIVER=offscreen 运行：
+//   TABBY_BIN=/mnt/d/GitHub/Tabby/bin vm spikes/spike5_linux_desktop.tb
+// 断言面：真视频驱动（非 offscreen）开窗成功 + gui.info 后端字段 + snapshot 出真像素。
+// 窗口会在桌面上短暂可见（WSLg 经 RDP 合成到 Windows 桌面）。
+
+use gui
+
+plugin_load(`json`)
+
+var int W = gui.window(`gshell-linux-desktop-probe`, 480, 240)
+var int lbl = gui.label(W, `gshell G7 — Linux 桌面冒烟 ✓`)
+gui.pack(lbl, padx: 20, pady: 20)
+gui.update(500)
+
+var dict i = gui.info()
+print(`video    = ` + to_string(dict_get(i, `video`)))
+print(`renderer = ` + to_string(dict_get(i, `renderer`)))
+print(`sdl      = ` + to_string(dict_get(i, `sdl`)))
+print(`scale    = ` + to_string(dict_get(i, `scale`)))
+print(`dark     = ` + to_string(dict_get(i, `dark`)))
+
+var stream png = gui.snapshot(W)
+print(`snapshot = ` + to_string(stream_size(png)) + ` bytes`)
+
+var int ok = 0
+if (stream_size(png) > 1000) {
+    ok = 1
+}
+var string vid = to_string(dict_get(i, `video`))
+if (vid == `offscreen`) {
+    print(`FAIL: 仍是 offscreen——WSLg 显示未接通（DISPLAY/WAYLAND_DISPLAY）`)
+    ok = 0
+}
+if (ok == 1) {
+    print(`LINUX DESKTOP PROBE PASS (video=` + vid + `)`)
+    process_exit(0)
+}
+print(`LINUX DESKTOP PROBE FAIL`)
+process_exit(1)

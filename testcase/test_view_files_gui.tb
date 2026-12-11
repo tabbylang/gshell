@@ -89,6 +89,25 @@ function collect_names(node, out) :
     return 1
 }
 
+// G7 普查口径：动态文字 label 的 name 槽留给活文字，用途说明走 description（hint）
+function collect_descs(node, out) :
+{
+    if (type_of(node) != `dict`) {
+        return 0
+    }
+    var any ds = dict_get(node, `description`)
+    if (type_of(ds) == `string`) {
+        set_add(out, ds)
+    }
+    var any ch2 = dict_get(node, `children`)
+    if (type_of(ch2) == `list`) {
+        for each (c in ch2) {
+            collect_descs(c, out)
+        }
+    }
+    return 1
+}
+
 // ==================== 装配（offscreen）====================
 
 var int W = gui.window(`gshell-g3-offline`, 960, 640)
@@ -109,7 +128,8 @@ check(`列表句柄在册`, vf.vf_h_list() != 0)
 check(`队列句柄在册`, vf.vf_h_queue() != 0)
 var any node = gui.tree(W, -1)
 check(`tree 出节点`, type_of(node) == `dict`)
-// describe 命名普查（docs/02 §8 纪律①：自动化按名字找）
+// describe 命名普查（docs/02 §8 纪律①：自动化按名字找；G7 口径：动态文字件走 hint，
+// name 槽留给活文字——files-msg 不再占 name，改查 description 通道）
 var set names = set_new()
 collect_names(node, names)
 var list want = list_new()
@@ -126,7 +146,6 @@ list_push(want, `files-queue`)
 list_push(want, `files-cancel`)
 list_push(want, `files-pause`)
 list_push(want, `files-verify`)
-list_push(want, `files-msg`)
 var int named_ok = 1
 for each (nm in want) {
     if (set_contains(names, to_string(nm)) != true) {
@@ -134,7 +153,11 @@ for each (nm in want) {
         print(`    缺 describe 名: ` + to_string(nm))
     }
 }
-check(`describe 命名齐全（14 件）`, named_ok == 1)
+check(`describe 命名齐全（13 件）`, named_ok == 1)
+var set descs = set_new()
+collect_descs(node, descs)
+check(`动态文字件走 hint 通道（files-msg description 在册）`,
+      set_contains(descs, `操作结果/错误消息`) == true)
 
 print(`== 列表渲染（seed）==`)
 var list ents = list_new()

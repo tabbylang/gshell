@@ -1,0 +1,1287 @@
+// testcase/g7_journey.tb — G7 自动化剧本：外部 automation 协议（+ MCP 路径）驱动 gshell 全程。
+// docs/04 G7 验收：offscreen 下「起程 → 连本地 sshd → 跑命令 → 开 files 页下载小文件 →
+// 看 tasks → 截屏」自动化剧本。
+//
+// 用法（gshell 根目录）：
+//   vm testcase/g7_journey.tb <host> <port> <user> <口令|identity路径> [-w] [-p]
+//     -w  重写 golden 基线（testcase/g7_golden/）
+//     -p  驱动打包产物 .t（默认直跑 main.tb——两形态都过 = 分发验收，docs/04 G7）
+//
+// 与 e2e* 套件的区别：e2e* 是进程内驱动（gui.act/inject 直呼句柄）；本剧本是**外部进程**
+// 经 `--gui-automation` 的 ND-JSON IPC 协议（hello/find/wait/act/screenshot/sync）驱动——
+// 与 AI agent 经 MCP 操作时走的完全同一条路，协议可用性本身就是被测面。MCP 路径一并
+// 验证：spawn $TABBY_BIN/stdlib/gui/gui_mcp.t，stdio JSON-RPC initialize + tools/call
+// gui_windows（需 TABBY_BIN 就位——docs/04 G7 风险项）。
+//
+// golden 口径（G3「易变列不入基线」同款裁决，docs/04 G7 交付注记）：
+//   - journey_login.png           登录页截图 sha256 逐字节比对（未连接态，全确定；亮色主题
+//                                 由应用侧 journey 模式钉住，临时 gui.json 不碰真 ~/.myssh）
+//   - journey_shell_value.txt     终端 textarea value 逐字节（固定命令、MOTD 已禁、无易变列）
+//   - journey_tasks_canonical.txt tasks 页树 canonical 逐字节（RTT/速度归一 <N>ms/<spd>）
+//   - journey_shell.png / journey_tasks.png
+//                                 参考产物：连接态状态栏 RTT 数字跨运行漂移，不做像素级
+//                                 golden——断言 PNG 签名 + 尺寸 + 落盘字节数
+//
+// 应用侧武装（main.tb journey 模式）：file_dialog 注入自动应答（save = 建议名落指定目录，
+// bus_fd_inject_auto——外部客户端无法逐次预置，N5 注入模式的 G7 延伸）+ 亮色主题钉住 +
+// 临时 config 路径（剧本建的别名不污染真 ~/.myssh/config.json）。
+//
+// 生产红线：仅连本地自建 sshd（127.0.0.1:2222，docs/00 §8）。
+
+plugin_load(`json`)
+
+// ==================== 参数 ====================
+
+var list ARGS = args()
+var string HOST = `127.0.0.1`
+var int PORT = 2222
+var string USER = `gautotest`
+var string CRED = ``              // 口令，或存在的文件路径 = identity 私钥（e2e_login 同约定）
+var int WFLAG = 0                 // -w 重写 golden
+var int PKG = 0                   // -p 驱动打包产物
+if (list_size(ARGS) > 0) {
+    HOST = to_string(list_get(ARGS, 0))
+}
+if (list_size(ARGS) > 1) {
+    PORT = to_int(list_get(ARGS, 1))
+}
+if (list_size(ARGS) > 2) {
+    USER = to_string(list_get(ARGS, 2))
+}
+if (list_size(ARGS) > 3) {
+    CRED = to_string(list_get(ARGS, 3))
+}
+for each (a in ARGS) {
+    if (to_string(a) == `-w`) {
+        WFLAG = 1
+    }
+    if (to_string(a) == `-p`) {
+        PKG = 1
+    }
+}
+
+// ==================== 常量 ====================
+
+const string AUTO_NAME = `gshellj`
+const string TOKEN_FILE = `tabby-gui-gshellj.token`
+const string GOLDEN = `testcase/g7_golden`
+const string DLDIR = `testcase/g7_dl`
+const string TMPDIR = `testcase/g7_tmp`
+const string TMPCFG = `testcase/g7_tmp/config.json`
+const string TMPGUI = `testcase/g7_tmp/gui.json`
+const string REMOTE_FX = `/tmp/g7_journey.txt`
+const string FX_CONTENT = `g7journey`
+const string PKG_NAME = `gshell_com.tabbyprojects.gshell_0.1.0.t`
+const string ALIAS = `g7test`
+const int WIN_W = 1024
+const int WIN_H = 680
+
+// ==================== 状态 ====================
+
+var int PASS = 0
+var int FAIL = 0
+var int APP = 0                   // gshell 子进程句柄
+var int APP_EXIT = -999           // -999 = 未退出
+var list APP_LINES = list_new()   // gshell stdout+stderr 行（回调泵入）
+var int MCPH = 0                  // gui_mcp 子进程句柄
+var int MCP_EXIT = -999
+var list MCP_OUT = list_new()     // gui_mcp stdout 行（JSON-RPC）
+var int CH = 0                    // automation IPC 通道
+var int SEQ = 0                   // 请求序号
+var stream RX = stream_new()      // 未消费的响应字节
+var string LAST_ERR = ``          // 最近一次协议错误（失败诊断用）
+
+// ==================== 基础件 ====================
+
+function ck(string name, int cond) :
+{
+    if (to_bool(cond)) {
+        PASS = PASS + 1
+        print(`  ok    ` + name)
+    } else {
+        FAIL = FAIL + 1
+        print(`  FAIL  ` + name)
+        if (LAST_ERR != ``) {
+            print(`        最近协议错误: ` + LAST_ERR)
+        }
+    }
+    return to_int(to_bool(cond))
+}
+
+function now_ms() :
+{
+    return timestamp_ms()
+}
+
+// 归一易变文本（canonical golden 用）：`Nms` → `<N>ms`（状态栏 RTT）；
+// `NB/s`/`N.NKB/s`… → `<spd>`（活动任务速度列）。其余数字（任务 id/计数/百分比）保留。
+function is_digit(string c) :
+{
+    return to_int(c >= `0` and c <= `9`)
+}
+
+function norm(string s) :
+{
+    var string out = ``
+    var int n = str_len(s)
+    var int i = 0
+    while (i < n)
+    {
+        var string c = str_char_at(s, i)
+        if (is_digit(c) == 1) {
+            var int j = i
+            while (j < n)
+            {
+                var string c2 = str_char_at(s, j)
+                if (is_digit(c2) == 1) {
+                    j = j + 1
+                } else {
+                    if (c2 == `.` and j + 1 < n and is_digit(str_char_at(s, j + 1)) == 1) {
+                        j = j + 2
+                    } else {
+                        break
+                    }
+                }
+            }
+            var string rest = str_sub(s, j, n - j)
+            if (str_find(rest, `ms`) == 0) {
+                out = out + `<N>ms`
+                i = j + 2
+            } else {
+                var int ulen = 0
+                if (str_find(rest, `B/s`) == 0) {
+                    ulen = 3
+                } else if (str_find(rest, `KB/s`) == 0) {
+                    ulen = 4
+                } else if (str_find(rest, `MB/s`) == 0) {
+                    ulen = 4
+                } else if (str_find(rest, `GB/s`) == 0) {
+                    ulen = 4
+                }
+                if (ulen > 0) {
+                    out = out + `<spd>`
+                    i = j + ulen
+                } else {
+                    out = out + str_sub(s, i, j - i)
+                    i = j
+                }
+            }
+        } else {
+            out = out + c
+            i = i + 1
+        }
+    }
+    return out
+}
+
+function vm_exe() :
+{
+    var string bin = env_get(`TABBY_BIN`)
+    if (bin == ``) {
+        bin = `../../Tabby/bin`
+    }
+    var string last = str_char_at(bin, str_len(bin) - 1)
+    if (last != `/` and last != `\\`) {
+        bin = bin + `/`
+    }
+    if (get_os() == `windows`) {
+        return bin + `vm.exe`
+    }
+    return bin + `vm`
+}
+
+function bin_dir() :
+{
+    var string bin = env_get(`TABBY_BIN`)
+    if (bin == ``) {
+        bin = `../../Tabby/bin`
+    }
+    var string last = str_char_at(bin, str_len(bin) - 1)
+    if (last != `/` and last != `\\`) {
+        bin = bin + `/`
+    }
+    return bin
+}
+
+// 命令行引用（Windows CreateProcess 原样收串；路径含空格时须引号）
+function q(string p) :
+{
+    return `"` + p + `"`
+}
+
+function file_write_text(string path, string s) :
+{
+    return file_write(path, s)
+}
+
+// golden 比对/写入：返回 1 一致（或 -w 已写入）
+function golden_text(string path, string content) :
+{
+    if (WFLAG == 1) {
+        file_write_text(path, content)
+        print(`        (golden 写入 ` + path + `)`)
+        return 1
+    }
+    if (file_exists(path) != 1) {
+        print(`        (无 golden ` + path + `——先 -w 生成)`)
+        return 1
+    }
+    return to_int(content == file_read(path))
+}
+
+function golden_sha(string path_png, stream png) :
+{
+    var string sha = sha256_bytes(png)
+    if (WFLAG == 1) {
+        file_write_stream(path_png, png)
+        file_write_text(path_png + `.sha`, sha + `\n`)
+        print(`        (golden 写入 ` + path_png + ` sha=` + str_sub(sha, 0, 12) + `…)`)
+        return 1
+    }
+    file_write_stream(path_png, png)   // 参考产物始终落盘
+    if (file_exists(path_png + `.sha`) != 1) {
+        print(`        (无 golden ` + path_png + `.sha——先 -w 生成)`)
+        return 1
+    }
+    var string want = str_trim(file_read(path_png + `.sha`))
+    return to_int(sha == want)
+}
+
+// PNG 有效性：签名 + IHDR 宽高（大端 4 字节，偏移 16/20）
+function png_ok(stream png, int want_w, int want_h) :
+{
+    if (stream_size(png) < 33) {
+        return 0
+    }
+    var stream head = stream_slice(png, 1, 3)
+    if (stream_to_str(head) != `PNG`) {
+        return 0
+    }
+    var int w = to_int(stream_get(png, 16)) * 16777216 + to_int(stream_get(png, 17)) * 65536 + to_int(stream_get(png, 18)) * 256 + to_int(stream_get(png, 19))
+    var int h = to_int(stream_get(png, 20)) * 16777216 + to_int(stream_get(png, 21)) * 65536 + to_int(stream_get(png, 22)) * 256 + to_int(stream_get(png, 23))
+    if (w != want_w or h != want_h) {
+        LAST_ERR = `PNG 尺寸 ` + to_string(w) + `x` + to_string(h) + ` ≠ ` + to_string(want_w) + `x` + to_string(want_h)
+        return 0
+    }
+    return 1
+}
+
+// ==================== 子进程回调（new_process 交付：一整行/次；exit 收尾） ====================
+
+function app_cb(handle, chan, data) :
+{
+    if (chan == `exit`) {
+        APP_EXIT = to_int(data)
+        return 1
+    }
+    list_push(APP_LINES, to_string(chan) + `: ` + to_string(data))
+    if (list_size(APP_LINES) > 400) {
+        list_remove(APP_LINES, 0)
+    }
+    return 1
+}
+
+function mcp_cb(handle, chan, data) :
+{
+    if (chan == `exit`) {
+        MCP_EXIT = to_int(data)
+        return 1
+    }
+    if (to_string(chan) == `stdout`) {
+        list_push(MCP_OUT, to_string(data))
+    }
+    return 1
+}
+
+function app_tail(int n) :
+{
+    var string s = ``
+    var int from = list_size(APP_LINES) - n
+    if (from < 0) {
+        from = 0
+    }
+    var int i = from
+    while (i < list_size(APP_LINES))
+    {
+        s = s + `    | ` + to_string(list_get(APP_LINES, i)) + `\n`
+        i = i + 1
+    }
+    return s
+}
+
+// ==================== automation 协议客户端（ND-JSON over IPC） ====================
+
+function ac_send(dict req) :
+{
+    var string line = json_stringify(req) + `\n`
+    if (ipc_send(CH, line) < 0) {
+        LAST_ERR = `ipc_send 失败`
+        return 0
+    }
+    return 1
+}
+
+// 收一整行响应（deadline 界限；断连 → notfound 语义按错误处理）
+function ac_recv_line(int deadline) :
+{
+    while (now_ms() < deadline)
+    {
+        var int nl = stream_find(RX, 10, 0)
+        if (nl >= 0) {
+            var string line = stream_to_str(stream_slice(RX, 0, nl))
+            RX = stream_slice(RX, nl + 1, stream_size(RX) - nl - 1)
+            return line
+        }
+        var any chunk = ipc_recv_bytes(CH, 200)
+        if (type_of(chunk) == `notfound`) {
+            LAST_ERR = `automation 通道断开`
+            return ``
+        }
+        if (stream_size(chunk) > 0) {
+            RX = stream_concat(RX, chunk)
+        }
+    }
+    LAST_ERR = `等待响应超时`
+    return ``
+}
+
+// 请求-响应一一对应（协议保证按序返回）
+function ac_call(dict req, int tmo) :
+{
+    var dict out = dict_new()
+    dict_set(out, `ok`, false)
+    if (CH <= 0) {
+        LAST_ERR = `未连接 automation 通道`
+        return out
+    }
+    SEQ = SEQ + 1
+    dict_set(req, `id`, SEQ)
+    if (tmo > 0) {
+        dict_set(req, `timeout_ms`, tmo)
+    }
+    if (ac_send(req) == 0) {
+        return out
+    }
+    var string line = ac_recv_line(now_ms() + tmo + 3000)
+    if (line == ``) {
+        return out
+    }
+    var any resp = json_parse(line)
+    if (type_of(resp) != `dict`) {
+        LAST_ERR = `响应非 JSON 对象: ` + str_sub(line, 0, 80)
+        return out
+    }
+    if (to_bool(dict_get(resp, `ok`)) != true) {
+        var any e = dict_get(resp, `error`)
+        if (type_of(e) == `string`) {
+            LAST_ERR = to_string(e)
+        } else {
+            LAST_ERR = `请求失败（无错误文本）`
+        }
+        return out
+    }
+    dict_set(out, `ok`, true)
+    var any r = dict_get(resp, `result`)
+    dict_set(out, `result`, r)
+    return out
+}
+
+// ---- 便利封装 ----
+
+function ac_ping() :
+{
+    var dict req = dict_new()
+    dict_set(req, `op`, `ping`)
+    return to_int(to_bool(dict_get(ac_call(req, 5000), `ok`)))
+}
+
+// find：conds = dict{kind/role/name/contains/value/target}（可选键）→ list 节点（失败 → 空表）
+// dict_keys 返回逗号分隔串（非 list——G0 实测），须 str_split 后迭代
+function ac_find(dict conds) :
+{
+    var dict req = dict_new()
+    dict_set(req, `op`, `find`)
+    for each (k in str_split(dict_keys(conds), `,`))
+    {
+        var string ks = str_trim(to_string(k))
+        if (ks != ``) {
+            dict_set(req, ks, dict_get(conds, ks))
+        }
+    }
+    var dict res = ac_call(req, 5000)
+    var list out = list_new()
+    if (to_bool(dict_get(res, `ok`)) == true) {
+        var any r = dict_get(res, `result`)
+        if (type_of(r) == `list`) {
+            out = r
+        }
+    }
+    return out
+}
+
+// wait：conds + timeout_ms（服务端每 100ms 在主线程 find 一次）
+function ac_wait(dict conds, int tmo) :
+{
+    var dict req = dict_new()
+    dict_set(req, `op`, `wait`)
+    for each (k in str_split(dict_keys(conds), `,`))
+    {
+        var string ks = str_trim(to_string(k))
+        if (ks != ``) {
+            dict_set(req, ks, dict_get(conds, ks))
+        }
+    }
+    dict_set(req, `timeout_ms`, tmo)
+    var dict res = ac_call(req, tmo + 2000)
+    var list out = list_new()
+    if (to_bool(dict_get(res, `ok`)) == true) {
+        var any r = dict_get(res, `result`)
+        if (type_of(r) == `list`) {
+            out = r
+        }
+    }
+    return out
+}
+
+function ac_tree_all() :
+{
+    var dict req = dict_new()
+    dict_set(req, `op`, `tree`)
+    var dict res = ac_call(req, 10000)
+    var list out = list_new()
+    if (to_bool(dict_get(res, `ok`)) == true) {
+        var any r = dict_get(res, `result`)
+        if (type_of(r) == `list`) {
+            out = r
+        } else if (type_of(r) == `dict`) {
+            list_push(out, r)
+        }
+    }
+    return out
+}
+
+function ac_sync() :
+{
+    var dict req = dict_new()
+    dict_set(req, `op`, `sync`)
+    return to_int(to_bool(dict_get(ac_call(req, 10000), `ok`)))
+}
+
+// act：target id + action（arg 可 notfound → 不带）
+function ac_act(int target, string action, any arg, string mods) :
+{
+    var dict req = dict_new()
+    dict_set(req, `op`, `act`)
+    dict_set(req, `target`, target)
+    dict_set(req, `action`, action)
+    if (type_of(arg) != `notfound` and arg != null) {
+        dict_set(req, `arg`, arg)
+    }
+    if (mods != ``) {
+        dict_set(req, `mods`, mods)
+    }
+    dict_set(req, `sync`, true)
+    var dict res = ac_call(req, 15000)
+    return to_int(to_bool(dict_get(res, `ok`)))
+}
+
+function ac_screenshot() :
+{
+    var dict req = dict_new()
+    dict_set(req, `op`, `screenshot`)
+    var dict res = ac_call(req, 20000)
+    if (to_bool(dict_get(res, `ok`)) != true) {
+        return stream_new()
+    }
+    var any r = dict_get(res, `result`)
+    if (type_of(r) != `dict`) {
+        LAST_ERR = `screenshot 结果非 dict`
+        return stream_new()
+    }
+    var any b64 = dict_get(r, `png`)
+    if (type_of(b64) != `string`) {
+        LAST_ERR = `screenshot 无 png 字段`
+        return stream_new()
+    }
+    return str_to_stream(base64_decode(to_string(b64)))
+}
+
+// ---- 节点查找（describe 命名 = 定位键；label 的 name 槽 = 活文字，见普查口径） ----
+
+function node_id(any node) :
+{
+    if (type_of(node) != `dict`) {
+        return 0
+    }
+    return to_int(dict_get(node, `id`))
+}
+
+function node_str(any node, string key) :
+{
+    if (type_of(node) != `dict`) {
+        return ``
+    }
+    var any v = dict_get(node, key)
+    if (type_of(v) != `string`) {
+        return ``
+    }
+    return to_string(v)
+}
+
+// 按 describe 名找唯一节点 → id（0 = 未找到）
+function id_by_name(string kind, string name) :
+{
+    var dict conds = dict_new()
+    if (kind != ``) {
+        dict_set(conds, `kind`, kind)
+    }
+    dict_set(conds, `name`, name)
+    var list r = ac_find(conds)
+    if (list_size(r) == 0) {
+        LAST_ERR = `找不到 ` + kind + ` name=` + name
+        return 0
+    }
+    return node_id(list_get(r, 0))
+}
+
+// listbox items 里第一个含 needle 的行号（-1 = 无）；items 为节点内嵌 list
+function row_of(any node, string needle) :
+{
+    if (type_of(node) != `dict`) {
+        return -1
+    }
+    var any items = dict_get(node, `items`)
+    if (type_of(items) != `list`) {
+        return -1
+    }
+    var int i = 0
+    while (i < list_size(items))
+    {
+        if (str_find(to_string(list_get(items, i)), needle) >= 0) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+function first_node(dict conds) :
+{
+    var list r = ac_find(conds)
+    if (list_size(r) == 0) {
+        return dict_new()
+    }
+    return list_get(r, 0)
+}
+
+// 轮询：name 定位的控件（entry/textarea 的 value，listbox 的 items 串接）含 needle
+// ——find 的 contains/value 条件到不了「value 子串」，故客户端自轮（墙钟 deadline，G5 纪律）
+function poll_value(string kind, string name, string needle, int tmo) :
+{
+    var int deadline = now_ms() + tmo
+    var dict conds = dict_new()
+    dict_set(conds, `kind`, kind)
+    dict_set(conds, `name`, name)
+    while (now_ms() < deadline)
+    {
+        var any node = first_node(conds)
+        if (type_of(node) == `dict` and dict_size(node) > 0) {
+            if (str_find(node_str(node, `value`), needle) >= 0) {
+                return 1
+            }
+            if (row_of(node, needle) >= 0) {
+                return 1
+            }
+        }
+        sleep(150)
+    }
+    LAST_ERR = `轮询超时: ` + kind + ` ` + name + ` 未出现 ` + needle
+    return 0
+}
+
+// 轮询 listbox 行文本满足「含 needle 且含 flag」→ 行号（-1 = 超时）
+function poll_row(string name, string needle, string flag, int tmo) :
+{
+    var int deadline = now_ms() + tmo
+    var dict conds = dict_new()
+    dict_set(conds, `kind`, `listbox`)
+    dict_set(conds, `name`, name)
+    while (now_ms() < deadline)
+    {
+        var any node = first_node(conds)
+        if (type_of(node) == `dict` and dict_size(node) > 0) {
+            var any items = dict_get(node, `items`)
+            if (type_of(items) == `list`) {
+                var int i = 0
+                while (i < list_size(items))
+                {
+                    var string t = to_string(list_get(items, i))
+                    if (str_find(t, needle) >= 0) {
+                        if (flag == `` or str_find(t, flag) >= 0) {
+                            return i
+                        }
+                    }
+                    i = i + 1
+                }
+            }
+        }
+        sleep(150)
+    }
+    LAST_ERR = `轮询超时: listbox ` + name + ` 无行含 ` + needle + ` ` + flag
+    return -1
+}
+
+// wait 状态栏文字（label 未命名 → name 槽 = 活文字，contains 直达）
+function wait_label(string needle, int tmo) :
+{
+    var dict conds = dict_new()
+    dict_set(conds, `kind`, `label`)
+    dict_set(conds, `contains`, needle)
+    var list r = ac_wait(conds, tmo)
+    if (list_size(r) > 0) {
+        return 1
+    }
+    LAST_ERR = `wait 超时: label 含 ` + needle + `（` + LAST_ERR + `）`
+    return 0
+}
+
+// ==================== canonical 树转储（golden 用） ====================
+
+function dump_node(any node, int depth, list out) :
+{
+    if (type_of(node) != `dict`) {
+        return 0
+    }
+    var string kind = node_str(node, `kind`)
+    var string pad = ``
+    var int i = 0
+    while (i < depth)
+    {
+        pad = pad + `  `
+        i = i + 1
+    }
+    var string line = pad + kind
+    var string nm = node_str(node, `name`)
+    if (nm != ``) {
+        line = line + ` name=` + norm(nm)
+    }
+    var string ds = node_str(node, `description`)
+    if (ds != ``) {
+        line = line + ` desc=` + ds
+    }
+    if (kind == `entry`) {
+        if (to_bool(dict_get(node, `password`)) == true) {
+            line = line + ` value=<pw>`
+        } else {
+            line = line + ` value=` + norm(node_str(node, `value`))
+        }
+    } else if (kind == `textarea`) {
+        // 终端/日志正文单独 golden（journey_shell_value.txt），树里只留规模指纹——
+        // 日志含时长类易变文本，逐字节会假红
+        var string v = node_str(node, `value`)
+        var int nl = 1
+        var int k = 0
+        while (k < str_len(v))
+        {
+            if (str_char_at(v, k) == `\n`) {
+                nl = nl + 1
+            }
+            k = k + 1
+        }
+        line = line + ` lines=` + to_string(nl)
+    } else if (kind == `listbox`) {
+        var any items = dict_get(node, `items`)
+        if (type_of(items) == `list`) {
+            line = line + ` count=` + to_string(list_size(items))
+            list_push(out, line)
+            // 行文本入 canonical（终态行无易变速度列——G3 口径；RTT/速度归一兜底）
+            var int r = 0
+            while (r < list_size(items))
+            {
+                list_push(out, pad + `  - ` + norm(to_string(list_get(items, r))))
+                r = r + 1
+            }
+            var any ch2 = dict_get(node, `children`)
+            if (type_of(ch2) == `list`) {
+                var int c2 = 0
+                while (c2 < list_size(ch2))
+                {
+                    dump_node(list_get(ch2, c2), depth + 1, out)
+                    c2 = c2 + 1
+                }
+            }
+            return 1
+        }
+    }
+    if (to_bool(dict_get(node, `enabled`)) != true) {
+        line = line + ` [disabled]`
+    }
+    list_push(out, line)
+    var any ch = dict_get(node, `children`)
+    if (type_of(ch) == `list`) {
+        var int c = 0
+        while (c < list_size(ch))
+        {
+            dump_node(list_get(ch, c), depth + 1, out)
+            c = c + 1
+        }
+    }
+    return 1
+}
+
+function dump_tree() :
+{
+    var list out = list_new()
+    var list wins = ac_tree_all()
+    var int i = 0
+    while (i < list_size(wins))
+    {
+        dump_node(list_get(wins, i), 0, out)
+        i = i + 1
+    }
+    var string s = ``
+    var int j = 0
+    while (j < list_size(out))
+    {
+        s = s + to_string(list_get(out, j)) + `\n`
+        j = j + 1
+    }
+    return s
+}
+
+// ==================== MCP 路径验证（gui_mcp.t，stdio JSON-RPC） ====================
+
+function mcp_start() :
+{
+    var string cmd = q(vm_exe()) + ` ` + q(bin_dir() + `stdlib/gui/gui_mcp.t`) + ` ` + AUTO_NAME + ` --dir ` + q(dir_current())
+    MCPH = new_process(cmd, `mcp_cb`, dir_current(), 0)
+    if (MCPH <= 0) {
+        LAST_ERR = `gui_mcp 进程启动失败（TABBY_BIN 就位？` + bin_dir() + `）`
+        return 0
+    }
+    return 1
+}
+
+// 收 id 匹配的 JSON-RPC 响应（回调在语句间泵出——轮询 + sleep）
+function mcp_response(int want_id, int tmo) :
+{
+    var int deadline = now_ms() + tmo
+    while (now_ms() < deadline)
+    {
+        var int i = 0
+        while (i < list_size(MCP_OUT))
+        {
+            var any m = json_parse(to_string(list_get(MCP_OUT, i)))
+            if (type_of(m) == `dict`) {
+                var any mid = dict_get(m, `id`)
+                if (type_of(mid) == `int` and to_int(mid) == want_id) {
+                    return m
+                }
+            }
+            i = i + 1
+        }
+        sleep(100)
+    }
+    LAST_ERR = `MCP 响应超时 id=` + to_string(want_id)
+    return dict_new()
+}
+
+function mcp_send(dict msg) :
+{
+    if (MCPH <= 0) {
+        return 0
+    }
+    return to_int(process_write(MCPH, json_stringify(msg) + `\n`) >= 0)
+}
+
+function mcp_stop() :
+{
+    if (MCPH > 0) {
+        process_close_stdin(MCPH)
+        var int deadline = now_ms() + 5000
+        while (MCP_EXIT == -999 and now_ms() < deadline)
+        {
+            sleep(100)
+        }
+        if (MCP_EXIT == -999) {
+            process_kill(MCPH)
+        }
+        process_close(MCPH)
+        MCPH = 0
+    }
+    return 1
+}
+
+function step_mcp() :
+{
+    print(`-- MCP 路径（gui_mcp.t · stdio JSON-RPC）--`)
+    if (mcp_start() == 0) {
+        ck(`MCP 服务进程启动`, 0)
+        return 0
+    }
+    ck(`MCP 服务进程启动`, 1)
+    var dict init = dict_new()
+    dict_set(init, `jsonrpc`, `2.0`)
+    dict_set(init, `id`, 1)
+    dict_set(init, `method`, `initialize`)
+    var dict ip = dict_new()
+    dict_set(ip, `protocolVersion`, `2025-06-18`)
+    dict_set(ip, `capabilities`, dict_new())
+    var dict ci = dict_new()
+    dict_set(ci, `name`, `gshell-g7-journey`)
+    dict_set(ci, `version`, `0.1.0`)
+    dict_set(ip, `clientInfo`, ci)
+    dict_set(init, `params`, ip)
+    mcp_send(init)
+    var any r1 = mcp_response(1, 15000)
+    var int ok1 = 0
+    if (type_of(r1) == `dict` and dict_size(r1) > 0) {
+        var any res = dict_get(r1, `result`)
+        if (type_of(res) == `dict`) {
+            var any pv = dict_get(res, `protocolVersion`)
+            ok1 = to_int(type_of(pv) == `string`)
+        }
+    }
+    ck(`MCP initialize → protocolVersion`, ok1)
+    var dict inited = dict_new()
+    dict_set(inited, `jsonrpc`, `2.0`)
+    dict_set(inited, `method`, `notifications/initialized`)
+    mcp_send(inited)
+    // tools/call gui_windows：MCP 服务自连 token（--dir = CWD）→ 应列出 gshell 主窗
+    var dict tw = dict_new()
+    dict_set(tw, `jsonrpc`, `2.0`)
+    dict_set(tw, `id`, 2)
+    dict_set(tw, `method`, `tools/call`)
+    var dict tp = dict_new()
+    dict_set(tp, `name`, `gui_windows`)
+    dict_set(tp, `arguments`, dict_new())
+    dict_set(tw, `params`, tp)
+    mcp_send(tw)
+    var any r2 = mcp_response(2, 15000)
+    var int ok2 = 0
+    if (type_of(r2) == `dict` and dict_size(r2) > 0) {
+        var any res2 = dict_get(r2, `result`)
+        if (type_of(res2) == `dict`) {
+            var any content = dict_get(res2, `content`)
+            if (type_of(content) == `list` and list_size(content) > 0) {
+                var any c0 = list_get(content, 0)
+                if (type_of(c0) == `dict`) {
+                    var string txt = node_str(c0, `text`)
+                    ok2 = to_int(str_find(txt, `gshell`) >= 0)
+                    if (ok2 == 0) {
+                        LAST_ERR = `gui_windows 文本无 gshell: ` + str_sub(txt, 0, 120)
+                    }
+                }
+            }
+        }
+    }
+    ck(`MCP tools/call gui_windows → 主窗在列`, ok2)
+    if (ok2 == 0) {
+        // 诊断：MCP stdout 原始行（JSON-RPC 响应/错误文本）
+        var int di = 0
+        while (di < list_size(MCP_OUT) and di < 4)
+        {
+            print(`        [mcp] ` + str_sub(to_string(list_get(MCP_OUT, di)), 0, 200))
+            di = di + 1
+        }
+    }
+    mcp_stop()
+    return 1
+}
+
+// ==================== 剧本步骤 ====================
+
+function step_spawn() :
+{
+    print(`-- 起程（spawn gshell · offscreen · --gui-automation ` + AUTO_NAME + `）--`)
+    // fixture 幂等（G5 教训：残留让 golden 失真——开头全量重建）
+    dir_create(TMPDIR)
+    dir_create(GOLDEN)
+    if (file_exists(TOKEN_FILE) == 1) {
+        // 上轮被强杀的残留：删掉——若有僵尸实例占着 IPC 名，新实例 listen 失败
+        // 不会重写 token，客户端等不到新 token 即响亮失败（好过静默驱动僵尸）
+        file_delete(TOKEN_FILE)
+    }
+    if (file_exists(TMPCFG) == 1) {
+        file_delete(TMPCFG)
+    }
+    if (file_exists(DLDIR) == 1) {
+        var any dl = dir_list(DLDIR)
+        if (type_of(dl) == `list`) {
+            for each (f in dl)
+            {
+                file_delete(DLDIR + `/` + to_string(f))
+            }
+        }
+    } else {
+        dir_create(DLDIR)
+    }
+    var string target = `main.tb`
+    if (PKG == 1) {
+        if (file_exists(PKG_NAME) != 1) {
+            print(`FAIL: -p 需要打包产物 ` + PKG_NAME + `（先 build）`)
+            FAIL = FAIL + 1
+            return 0
+        }
+        target = PKG_NAME
+    }
+    env_set(`SDL_VIDEO_DRIVER`, `offscreen`)
+    var string cmd = q(vm_exe()) + ` --gui-automation ` + AUTO_NAME + ` ` + target + ` journey ` + DLDIR + ` ` + TMPCFG
+    print(`  $ ` + cmd)
+    APP = new_process(cmd, `app_cb`, dir_current(), 1)
+    if (APP <= 0) {
+        ck(`gshell 进程启动`, 0)
+        return 0
+    }
+    ck(`gshell 进程启动`, 1)
+    // token 文件 = 监听就绪信号（gui.md：名字占住后才写，第二实例不会覆盖）
+    var int deadline = now_ms() + 45000
+    while (file_exists(TOKEN_FILE) != 1 and now_ms() < deadline)
+    {
+        if (APP_EXIT != -999) {
+            break
+        }
+        sleep(150)
+    }
+    if (file_exists(TOKEN_FILE) != 1) {
+        ck(`automation 监听就绪（token 文件）`, 0)
+        print(app_tail(15))
+        return 0
+    }
+    ck(`automation 监听就绪（token 文件）`, 1)
+    var string token = str_trim(file_read(TOKEN_FILE))
+    // 连接 + hello（token 是唯一门槛）
+    var int cdead = now_ms() + 10000
+    while (CH <= 0 and now_ms() < cdead)
+    {
+        CH = ipc_connect(AUTO_NAME)
+        if (CH <= 0) {
+            sleep(200)
+        }
+    }
+    if (CH <= 0) {
+        ck(`IPC 连接 ` + AUTO_NAME, 0)
+        return 0
+    }
+    ck(`IPC 连接 ` + AUTO_NAME, 1)
+    var dict hello = dict_new()
+    dict_set(hello, `op`, `hello`)
+    dict_set(hello, `token`, token)
+    var dict hres = ac_call(hello, 8000)
+    var int proto = 0
+    if (to_bool(dict_get(hres, `ok`)) == true) {
+        var any r = dict_get(hres, `result`)
+        if (type_of(r) == `dict`) {
+            proto = to_int(dict_get(r, `protocol`))
+        }
+    }
+    ck(`hello → protocol 2（实测 ` + to_string(proto) + `）`, to_int(proto == 2))
+    // 登录页在（未连接态）：窗口 + 别名列表 + 直输框
+    var dict wc = dict_new()
+    dict_set(wc, `kind`, `window`)
+    var list wins = ac_find(wc)
+    ck(`窗口在册（find kind=window）`, to_int(list_size(wins) > 0))
+    return to_int(list_size(wins) > 0)
+}
+
+function step_login() :
+{
+    print(`-- 登录页（automation act：新建表单 → 别名双击直连）--`)
+    // 登录页截图（未连接态，全确定 → 像素 golden）
+    ac_sync()
+    sleep(400)
+    var stream png = ac_screenshot()
+    ck(`登录页截图（PNG 签名 + ` + to_string(WIN_W) + `x` + to_string(WIN_H) + `）`, png_ok(png, WIN_W, WIN_H))
+    ck(`登录页截图 golden sha 一致`, golden_sha(GOLDEN + `/journey_login.png`, png))
+    // 新建表单（页内态，G4 纪律：真控件可 act）
+    var int bnew = id_by_name(`button`, `login new`)
+    ck(`find 新建按钮（describe name）`, to_int(bnew > 0))
+    if (bnew <= 0) {
+        return 0
+    }
+    ac_act(bnew, `click`, null, ``)
+    var dict fc = dict_new()
+    dict_set(fc, `kind`, `entry`)
+    dict_set(fc, `name`, `conn form name`)
+    var list fr = ac_wait(fc, 8000)
+    ck(`表单打开（wait conn form name）`, to_int(list_size(fr) > 0))
+    if (list_size(fr) == 0) {
+        return 0
+    }
+    // 七字段表单填六（口令留空——identity 登录；口令路径则反之）
+    ac_act(node_id(list_get(fr, 0)), `set_text`, ALIAS, ``)
+    var int ehost = id_by_name(`entry`, `conn form host`)
+    var int eport = id_by_name(`entry`, `conn form port`)
+    var int euser = id_by_name(`entry`, `conn form user`)
+    var int ekey = id_by_name(`entry`, `conn form identity`)
+    var int epass = id_by_name(`entry`, `conn form password`)
+    ck(`表单字段齐（host/port/user/identity/password find）`,
+       to_int(ehost > 0 and eport > 0 and euser > 0 and ekey > 0 and epass > 0))
+    ac_act(ehost, `set_text`, HOST, ``)
+    ac_act(eport, `set_text`, to_string(PORT), ``)
+    ac_act(euser, `set_text`, USER, ``)
+    if (CRED != `` and file_exists(CRED) == 1) {
+        ac_act(ekey, `set_text`, CRED, ``)
+    } else {
+        ac_act(epass, `set_text`, CRED, ``)
+    }
+    var int bsave = id_by_name(`button`, `conn form save`)
+    ac_act(bsave, `click`, null, ``)
+    // 落盘 → 回浏览态，别名行出现
+    var int row = poll_row(`saved connections`, ALIAS, ``, 8000)
+    ck(`表单保存 → 别名行出现（config 落盘 ` + TMPCFG + `）`, to_int(row >= 0))
+    if (row < 0) {
+        return 0
+    }
+    ck(`临时 config 落盘存在`, to_int(file_exists(TMPCFG) == 1))
+    // 双击别名 = cm_pick（identity 在档 → 直连，无口令待决态）
+    var int lb = id_by_name(`listbox`, `saved connections`)
+    ac_act(lb, `doubleclick`, row, ``)
+    ck(`双击别名 → 状态栏 已连接（wait label）`, wait_label(`已连接`, 30000))
+    return 1
+}
+
+function step_shell() :
+{
+    print(`-- Shell 页（type 注入 → 远端真执行 → value golden）--`)
+    var int ta = id_by_name(`textarea`, `terminal`)
+    ck(`find 终端面（describe name=terminal）`, to_int(ta > 0))
+    if (ta <= 0) {
+        return 0
+    }
+    // 等远端 prompt（避免与登录输出/重画竞态——G2 settle 纪律）
+    ck(`终端 prompt 就绪（value 含 $）`, poll_value(`textarea`, `terminal`, `$`, 20000))
+    // 往返证明：算术展开输出串不出现在输入回显里（e2e G2 同款）
+    shell_type(`echo G7J$((6*7))`)
+    ck(`echo 命令 → 远端执行回显（G7J42）`, poll_value(`textarea`, `terminal`, `G7J42`, 20000))
+    // fixture：远端写小文件（files 页下载对象；剧本自给自足）
+    shell_type(`echo ` + FX_CONTENT + ` > ` + REMOTE_FX)
+    ck(`fixture 命令上屏（value 含 ` + REMOTE_FX + `）`, poll_value(`textarea`, `terminal`, REMOTE_FX, 20000))
+    // 命令完成 + 渲染落定后定格；双读稳定性自检（显示面与重画竞态的哨兵，G2 限制①）
+    sleep(800)
+    ac_sync()
+    var dict tc = dict_new()
+    dict_set(tc, `kind`, `textarea`)
+    dict_set(tc, `name`, `terminal`)
+    var string v1 = node_str(first_node(tc), `value`)
+    sleep(400)
+    var string v2 = node_str(first_node(tc), `value`)
+    ck(`终端 value 双读稳定（无在途重画）`, to_int(v1 == v2))
+    ck(`终端 value golden 一致`, golden_text(GOLDEN + `/journey_shell_value.txt`, v2))
+    // shell 屏参考截图（连接态：RTT 漂移，不做像素 golden——口径见头注）
+    var stream spng = ac_screenshot()
+    ck(`shell 屏截图（PNG 有效）`, png_ok(spng, WIN_W, WIN_H))
+    file_write_stream(GOLDEN + `/journey_shell.png`, spng)
+    return 1
+}
+
+// shell_type：e2e_type/e2e_enter 同款纪律——settle 后注入**纯文本**（不含换行），
+// Return 单独发。两个实测教训：① type 带 `\n` 时文本经 change 路径 `\n→\r` 直发、
+// type 的 Return 键再发一个 `\r` → 远端双执行（命令 + 空命令，屏上多一个空 prompt）；
+// ② poll 命中瞬间可能正在 render_flush，立刻注入会撞 vs_refresh 重画（G2 限制①：
+// 显示面丢行——vt 屏是对的，但树 value 读的是显示面）→ 注入前 sync+settle。
+function shell_type(string text) :
+{
+    var int ta = id_by_name(`textarea`, `terminal`)
+    if (ta <= 0) {
+        return 0
+    }
+    ac_sync()
+    sleep(500)
+    ac_act(ta, `type`, text, ``)
+    ac_sync()
+    sleep(250)
+    ac_act(ta, `key`, `Return`, ``)
+    return 1
+}
+
+function step_files() :
+{
+    print(`-- Files 页（切页 → 跳目录 → 选中下载 → 注入应答 → 队列终态）--`)
+    var dict tbc = dict_new()
+    dict_set(tbc, `kind`, `tabs`)
+    var list tbs = ac_find(tbc)
+    if (list_size(tbs) == 0) {
+        ck(`find tabs`, 0)
+        return 0
+    }
+    var int tabs = node_id(list_get(tbs, 0))
+    ac_act(tabs, `select`, 1, ``)          // Files = 第 2 页
+    var dict pc = dict_new()
+    dict_set(pc, `kind`, `entry`)
+    dict_set(pc, `name`, `files-path`)
+    var list pr = ac_wait(pc, 15000)        // 懒连接：进页首次建 SFTP 子系统
+    ck(`切 Files 页（wait files-path；懒连接建 SFTP）`, to_int(list_size(pr) > 0))
+    if (list_size(pr) == 0) {
+        return 0
+    }
+    ac_act(node_id(list_get(pr, 0)), `set_text`, `/tmp`, ``)
+    ac_act(node_id(list_get(pr, 0)), `key`, `Return`, ``)
+    var int frow = poll_row(`files-list`, `g7_journey.txt`, ``, 20000)
+    ck(`/tmp 列表出现 fixture 文件`, to_int(frow >= 0))
+    if (frow < 0) {
+        return 0
+    }
+    var int lb = id_by_name(`listbox`, `files-list`)
+    ac_act(lb, `select`, frow, ``)
+    var int bdl = id_by_name(`button`, `files-download`)
+    ck(`find 下载按钮`, to_int(bdl > 0))
+    ac_act(bdl, `click`, null, ``)
+    // 保存对话框 → 应用侧 journey 武装自动应答（建议名落 DLDIR）；等队列行到终态 ✓
+    var int qrow = poll_row(`files-queue`, `g7_journey.txt`, `✓`, 30000)
+    ck(`下载入队 → 队列终态（✓；注入应答路径）`, to_int(qrow >= 0))
+    // 本地落盘 + 内容对拍（剧本闭环：远端 fixture → 本地文件）
+    var string local = DLDIR + `/g7_journey.txt`
+    var int landed = 0
+    var int ddead = now_ms() + 5000
+    while (now_ms() < ddead)
+    {
+        if (file_exists(local) == 1) {
+            landed = 1
+            break
+        }
+        sleep(150)
+    }
+    ck(`本地文件落盘（` + local + `）`, landed)
+    if (landed == 1) {
+        var string got = str_trim(file_read(local))
+        ck(`内容对拍（` + FX_CONTENT + `）`, to_int(got == FX_CONTENT))
+    } else {
+        ck(`内容对拍（` + FX_CONTENT + `）`, 0)
+    }
+    return 1
+}
+
+function step_tasks() :
+{
+    print(`-- Tasks 页（任务行 → 选中日志尾随 → canonical golden → 截屏）--`)
+    var dict tbc = dict_new()
+    dict_set(tbc, `kind`, `tabs`)
+    var list tbs = ac_find(tbc)
+    var int tabs = node_id(list_get(tbs, 0))
+    ac_act(tabs, `select`, 2, ``)          // Tasks = 第 3 页
+    var int trow = poll_row(`tasks list`, `g7_journey.txt`, ``, 10000)
+    ck(`任务列表出现下载任务行`, to_int(trow >= 0))
+    if (trow < 0) {
+        return 0
+    }
+    var int lb = id_by_name(`listbox`, `tasks list`)
+    ac_act(lb, `select`, trow, ``)
+    ac_sync()
+    sleep(400)                              // 选中 → 日志尾随填充
+    // 日志 pane（只读 textarea）有内容
+    var dict lc = dict_new()
+    dict_set(lc, `kind`, `textarea`)
+    dict_set(lc, `name`, `tasks log`)
+    var any lnode = first_node(lc)
+    var string lval = node_str(lnode, `value`)
+    ck(`日志尾随有内容（选中即尾随）`, to_int(str_len(lval) > 0))
+    // canonical golden（树结构 + 行文本；RTT/速度归一）
+    ac_sync()
+    var string canon = dump_tree()
+    ck(`tasks 页 canonical golden 一致`, golden_text(GOLDEN + `/journey_tasks_canonical.txt`, canon))
+    // 截屏（剧本终点）：参考产物 + 有效性断言
+    var stream png = ac_screenshot()
+    ck(`tasks 页截图（PNG 签名 + 尺寸）`, png_ok(png, WIN_W, WIN_H))
+    file_write_stream(GOLDEN + `/journey_tasks.png`, png)
+    ck(`tasks 页截图落盘（>10KB）`, to_int(stream_size(png) > 10000))
+    return 1
+}
+
+function step_cleanup() :
+{
+    print(`-- 收口（远端 fixture 清理 → 关窗确认 → 进程正常退出）--`)
+    // 远端 fixture 清理（经 shell 页，best effort——shell_type 同款 settle 纪律）
+    var dict tbc = dict_new()
+    dict_set(tbc, `kind`, `tabs`)
+    var list tbs = ac_find(tbc)
+    if (list_size(tbs) > 0) {
+        ac_act(node_id(list_get(tbs, 0)), `select`, 0, ``)
+        shell_type(`rm -f ` + REMOTE_FX)
+        sleep(800)
+    }
+    // 关窗：close → 活动任务（shell 会话在注册表 active）→ 确认模态（G6：真按钮子窗口）
+    var dict wc = dict_new()
+    dict_set(wc, `kind`, `window`)
+    var list wins = ac_find(wc)
+    if (list_size(wins) > 0) {
+        ac_act(node_id(list_get(wins, 0)), `close`, null, ``)
+    }
+    var int clicked = 0
+    var int deadline = now_ms() + 10000
+    while (now_ms() < deadline)
+    {
+        if (APP_EXIT != -999) {
+            break
+        }
+        var dict qc = dict_new()
+        dict_set(qc, `kind`, `button`)
+        dict_set(qc, `name`, `quit confirm yes`)
+        var list qr = ac_find(qc)
+        if (list_size(qr) > 0) {
+            ac_act(node_id(list_get(qr, 0)), `click`, null, ``)
+            clicked = 1
+            break
+        }
+        sleep(200)
+    }
+    ck(`关窗确认模态出现并可 act（仍要退出）`, clicked)
+    var int wdead = now_ms() + 15000
+    while (APP_EXIT == -999 and now_ms() < wdead)
+    {
+        sleep(150)
+    }
+    ck(`gshell 进程正常退出（exit=` + to_string(APP_EXIT) + `）`, to_int(APP_EXIT == 0))
+    if (APP_EXIT == -999) {
+        print(app_tail(10))
+        if (APP > 0) {
+            process_kill(APP)
+            process_close(APP)
+        }
+    }
+    // token 文件：正常退出自删；被杀残留则清掉（下一实例也会覆盖）
+    if (file_exists(TOKEN_FILE) == 1) {
+        file_delete(TOKEN_FILE)
+    }
+    if (CH > 0) {
+        ipc_close(CH)
+        CH = 0
+    }
+    return 1
+}
+
+// ==================== 主流程 ====================
+
+print(`== G7 自动化剧本（外部 automation 协议 + MCP）==`)
+var string FORM = `直跑源码`
+if (PKG == 1) {
+    FORM = `打包 .t`
+}
+print(`目标: ` + USER + `@` + HOST + `:` + to_string(PORT) + `  形态: ` + FORM)
+
+var int alive = step_spawn()
+if (alive == 1) {
+    step_mcp()
+    if (step_login() == 1) {
+        if (step_shell() == 1) {
+            step_files()
+            step_tasks()
+        }
+    }
+    step_cleanup()
+} else {
+    if (APP > 0) {
+        process_kill(APP)
+        process_close(APP)
+    }
+    if (file_exists(TOKEN_FILE) == 1) {
+        file_delete(TOKEN_FILE)
+    }
+}
+
+print(``)
+print(`G7 剧本小结: PASS=` + to_string(PASS) + ` FAIL=` + to_string(FAIL))
+if (FAIL > 0) {
+    process_exit(1)
+}
+process_exit(0)

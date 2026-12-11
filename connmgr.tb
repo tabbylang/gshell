@@ -76,7 +76,7 @@ function cm_build(frame) :
     gui.pack(gui.label(FRAME, `gshell — 连接`), pady: 12)
     // 常驻消息行（三态下都可见——Shell msg 行同位）；pack 固定件先于弹性件（G3 纪律）
     STATUS = gui.label(FRAME, `双击连接 · 新建/编辑/复制/删除走工具条`)
-    gui.describe(STATUS, name: `login msg`)
+    gui.describe(STATUS, hint: `登录页消息（连接结果/错误/操作提示）`)
     gui.pack(STATUS, side: `bottom`, pady: 6)
     PANEL = gui.frame(FRAME)
     gui.pack(PANEL, side: `bottom`, fill: `x`, padx: 16, pady: 4)
@@ -131,7 +131,7 @@ function cm_build_form() :
 {
     FORMF = gui.frame(PANEL)
     FORM_TTL = gui.label(FORMF, `新增连接`)
-    gui.describe(FORM_TTL, name: `conn form title`)
+    gui.describe(FORM_TTL, hint: `表单标题（新增/编辑/复制 三态说明）`)
     gui.pack(FORM_TTL, side: `top`, pady: 2)
     var int r1 = gui.frame(FORMF)
     gui.pack(r1, side: `top`, fill: `x`, pady: 2)
@@ -181,7 +181,7 @@ function cm_build_form() :
     gui.describe(BTN_FORM_CANCEL, name: `conn form cancel`)
     gui.pack(BTN_FORM_CANCEL, side: `left`, padx: 8)
     FORM_ERR = gui.label(r5, ``)
-    gui.describe(FORM_ERR, name: `conn form error`)
+    gui.describe(FORM_ERR, hint: `表单校验错误`)
     gui.pack(FORM_ERR, side: `left`)
     return 1
 }
@@ -190,7 +190,7 @@ function cm_build_confirm() :
 {
     CONFIRMF = gui.frame(PANEL)
     CONFIRM_LBL = gui.label(CONFIRMF, ``)
-    gui.describe(CONFIRM_LBL, name: `conn del text`)
+    gui.describe(CONFIRM_LBL, hint: `删除确认文案（别名与配置路径）`)
     gui.pack(CONFIRM_LBL, side: `left`, pady: 2)
     BTN_DEL_YES = gui.button(CONFIRMF, `确认删除`, command: `cm_del_yes`)
     gui.describe(BTN_DEL_YES, name: `conn del confirm`)
