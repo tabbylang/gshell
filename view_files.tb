@@ -385,9 +385,10 @@ function vf_entry_line(e) :
     if (isdir == 1) {
         disp = nm + `/`
     }
-    // G8.1 列宽：名字 26→34（用户真机长名截断贴死 size 列——加宽 + size 右对齐留隔）；
-    // 全行 73 码点（34+10+1+18+10），listbox 展开宽默认窗约 120 列容得下
-    return vf_pad(disp, 34) + vf_pad_left(vf_fmt_size(to_int(dict_get(e, `size`)), isdir), 10) + ` ` + vf_pad(to_string(dict_get(e, `date`)), 18) + to_string(dict_get(e, `perms`))
+    // G8.1/G8.2 列宽：名字 26→34→51（用户真机两轮加宽：长名截断贴死 size → 加宽 +
+    // size 右对齐留隔 → 再 +50%）；全行 90 码点（51+10+1+18+10），默认窗 listbox
+    // 展开约 120 列容得下
+    return vf_pad(disp, 51) + vf_pad_left(vf_fmt_size(to_int(dict_get(e, `size`)), isdir), 10) + ` ` + vf_pad(to_string(dict_get(e, `date`)), 18) + to_string(dict_get(e, `perms`))
 }
 
 // vf_xfer_line（纯）：任务 dict → 队列行。终态不显示速度（易变——golden 确定性）。
@@ -510,7 +511,7 @@ function vf_build(page_frame) :
     gui.describe(W_BTN_REFRESH, name: `files-refresh`, hint: `重新加载当前目录（F5）`)
     gui.pack(W_BTN_REFRESH, side: `left`)
     // 远端文件列表（多选：Ctrl/Shift 点击，库原生）
-    W_LIST = gui.listbox(PAGE, items: list_new(), height: 14, width: 64, selectmode: `multiple`, on_submit: `vf_on_list_submit`)
+    W_LIST = gui.listbox(PAGE, items: list_new(), height: 14, width: 90, selectmode: `multiple`, on_submit: `vf_on_list_submit`)
     gui.describe(W_LIST, name: `files-list`, hint: `远端文件；单击选择、Ctrl/Shift 多选、双击目录进入/文件预览`)
     gui.pack(W_LIST, side: `top`, fill: `both`, expand: true, padx: 8)
     // 工具条：[下载] [上传] [新建目录] [重命名] [删除]
