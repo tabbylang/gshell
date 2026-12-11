@@ -140,9 +140,10 @@ function vs_refresh() :
         }
         changed = 1
     }
-    // textarea 实际行数 ≠ target：用户编辑（Enter 插行/退格删行/粘贴多行）改了行数，
-    // 逐行重画无法增删行 → 全量重建归一（vt buffer 是唯一真相，set_text 覆盖用户残留）。
-    if (to_int(gui.line_count(W_AREA)) != target) {
+    // textarea 实际行数 ≠ target+1（尾空行不变量，见 vs_full_rebuild 注）：用户编辑
+    // （Enter 插行/退格删行/粘贴多行）改了行数 → 逐行重画无法增删行 → 全量重建归一
+    // （vt buffer 是唯一真相，set_text 覆盖用户残留）。
+    if (to_int(gui.line_count(W_AREA)) != target + 1) {
         vs_full_rebuild(sb, screen)
         SB_VIEW = nsb
         changed = 1
@@ -279,8 +280,12 @@ function vs_full_rebuild(list sb, list screen) :
         i = i + 1
     }
     if (n > 0) {
-        full = full + vs_line_text(list_get(screen, n - 1))
+        full = full + vs_line_text(list_get(screen, n - 1)) + `\n`
     }
+    // G8.1 尾空行不变量：textarea 竖滚按行 snap 且 clamp 在 floor((total-page)/row_h)，
+    // 视口像素高非行高整数倍时最大滚动停差一行——末行半截挂底滚不到位（等宽链首换
+    // consola 行高后实测）。尾随空行让被切的永远是空行，提示符行完整可见；
+    // 全库 line_count 口径 = target+1（vs_refresh 对齐判断同源）。
     gui.set_text(W_AREA, full)
     CACHE = list_new()
     RTAGS = list_new()

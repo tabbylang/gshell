@@ -214,6 +214,18 @@ function vf_pad(str, width) :
     return t + str_repeat(` `, width - n)
 }
 
+// vf_pad_left：右对齐补白（G8.1：size 列右对齐——满宽名字与数字间恒有前导空隔，
+// 消除「长名贴死 size」的视感重叠；size ≤9 码点（1023.9 GB）恒成立）
+function vf_pad_left(str, width) :
+{
+    var string t = to_string(str)
+    var int n = str_len(t)
+    if (n >= width) {
+        return str_sub(t, 0, width)
+    }
+    return str_repeat(` `, width - n) + t
+}
+
 // vf_bar：进度条 [####----]；total<=0 → 全 ?
 function vf_bar(bytes, total, width) :
 {
@@ -373,7 +385,9 @@ function vf_entry_line(e) :
     if (isdir == 1) {
         disp = nm + `/`
     }
-    return vf_pad(disp, 26) + vf_pad(vf_fmt_size(to_int(dict_get(e, `size`)), isdir), 10) + vf_pad(to_string(dict_get(e, `date`)), 18) + to_string(dict_get(e, `perms`))
+    // G8.1 列宽：名字 26→34（用户真机长名截断贴死 size 列——加宽 + size 右对齐留隔）；
+    // 全行 73 码点（34+10+1+18+10），listbox 展开宽默认窗约 120 列容得下
+    return vf_pad(disp, 34) + vf_pad_left(vf_fmt_size(to_int(dict_get(e, `size`)), isdir), 10) + ` ` + vf_pad(to_string(dict_get(e, `date`)), 18) + to_string(dict_get(e, `perms`))
 }
 
 // vf_xfer_line（纯）：任务 dict → 队列行。终态不显示速度（易变——golden 确定性）。
