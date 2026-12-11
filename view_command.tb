@@ -1,0 +1,603 @@
+// view_command.tb — Command 页（docs/03 §6，G5）：可保存命令控制台 GUI。
+//
+// 布局：工具条（[执行][添加…][删除] + 计数）→ 三态面板（msg/add/confirm 单帧互换——
+//   docs/02 §6 页内态纪律）→ 命令 listbox（双击 = 填入输入区）→ 输入区（entry 可补参数，
+//   回车 = 执行）→ 响应 textarea（只读、尾随、执行前清空——Shell 行为）。
+// 执行通道 = SSH exec（shfs_run 同步直调主线程，≤20s——G3 预览同款裁决，docs/02 §3 下行
+//   既定；连接建立期拒绝 = bus_connecting 守卫，G2 单读者教训）。**不依赖 agent、不随
+//   agent 缺席降级**（docs/03 §6：M7.4 后命令执行不经 agent；未连接时 shfs_run 优雅失败
+//   并回显错误）。白名单 RPC 族（agent_rpc）不在本页暴露（Shell M7.2 同款取舍；
+//   va_rpc_menu 保留在基座供协议层/回归）。
+// 命令列表持久化于 ~/.myssh/commands.json（config 快照读写，与 myssh 共格式；首次缺失以
+//   内置预设种子写入），缓存于 agent_ui.ST.cmd_list（持久键）。添加 = 命令串派生展示名
+//   （首 token ≤24 码点，Shell 同款）；删除 = 页内 confirm 态（破坏性动作二次确认）。
+// 偏离记录：执行为主线程同步阻塞（≤20s，UI 期间无响应）——Shell TUI 同行为（vc_run_cmd
+//   同步），GUI 如实继承；异步化（emit+post）留 G7 打磨评估。
+
+use gui
+use gui_bus
+use agent_ui as va
+use shfs as hf
+use config
+use ssh_conn as conn
+
+const int VC_EXEC_TIMEOUT = 20000
+const int VC_MSG_CAP = 160
+
+var int PAGE = 0
+var int BUILT = 0
+var int W_LIST = 0
+var int W_CMD = 0
+var int W_BTN_RUN = 0
+var int W_BTN_RUN2 = 0
+var int W_BTN_ADD = 0
+var int W_BTN_DEL = 0
+var int W_CNT = 0
+var int W_PANEL = 0
+var int W_MSGF = 0
+var int W_MSG = 0
+var int W_ADDF = 0
+var int W_ADD_ENTRY = 0
+var int W_BTN_ADD_OK = 0
+var int W_BTN_ADD_CANCEL = 0
+var int W_DELCONF = 0
+var int W_DEL_TXT = 0
+var int W_BTN_DEL_YES = 0
+var int W_BTN_DEL_NO = 0
+var int W_RESP_HDR = 0
+var int W_RESP = 0
+
+var string STATE = `browse`       // browse | add | confirm
+var list LAST_ROWS = list_new()   // 命令行身份比对基线
+var string LAST_RESP = `\x00`     // 响应区身份比对基线
+var string LAST_CNT = `\x00`
+var int VC_TEST_NET = 0           // 测试钩子：1 = 跳过连接建立期守卫（离线测试用）
+
+// ==================== 装配（统一协议）====================
+
+function vc_build(page_frame) :
+{
+    PAGE = page_frame
+    if (BUILT == 1) {
+        return PAGE
+    }
+    // 固定件先 pack、弹性件（响应区）最后（G3 pack 次序纪律）
+    var int bar = gui.frame(PAGE)
+    gui.pack(bar, side: `top`, fill: `x`, padx: 8, pady: 6)
+    W_BTN_RUN = gui.button(bar, `执行`, command: `vc_on_run`)
+    gui.describe(W_BTN_RUN, name: `command run`, hint: `执行输入区命令（SSH exec 同步；双击列表 = 填入输入区）`)
+    gui.pack(W_BTN_RUN, side: `left`)
+    W_BTN_ADD = gui.button(bar, `添加…`, command: `vc_on_add`)
+    gui.describe(W_BTN_ADD, name: `command add`, hint: `保存新命令到 ~/.myssh/commands.json（展示名自动派生）`)
+    gui.pack(W_BTN_ADD, side: `left`, padx: 8)
+    W_BTN_DEL = gui.button(bar, `删除`, command: `vc_on_del`)
+    gui.describe(W_BTN_DEL, name: `command delete`, hint: `删除选中命令（页内确认）`)
+    gui.pack(W_BTN_DEL, side: `left`)
+    W_CNT = gui.label(bar, `命令（0 条）`)
+    gui.describe(W_CNT, name: `command count`)
+    gui.pack(W_CNT, side: `right`)
+    // 三态面板（msg / add / confirm——单帧只显示其一）
+    W_PANEL = gui.frame(PAGE)
+    gui.pack(W_PANEL, side: `top`, fill: `x`, padx: 8)
+    W_MSGF = gui.frame(W_PANEL)
+    W_MSG = gui.label(W_MSGF, ``)
+    gui.describe(W_MSG, name: `command msg`)
+    gui.pack(W_MSG, side: `left`, pady: 2)
+    W_ADDF = gui.frame(W_PANEL)
+    gui.pack(gui.label(W_ADDF, `新命令（回车保存）：`), side: `left`, pady: 2)
+    W_ADD_ENTRY = gui.entry(W_ADDF, text: ``, width: 36, placeholder: `如 tail -n 50 /var/log/nginx/access.log`, command: `vc_add_ok`)
+    gui.describe(W_ADD_ENTRY, name: `command add input`)
+    gui.pack(W_ADD_ENTRY, side: `left`, padx: 8)
+    W_BTN_ADD_OK = gui.button(W_ADDF, `保存`, command: `vc_add_ok`)
+    gui.describe(W_BTN_ADD_OK, name: `command add ok`)
+    gui.pack(W_BTN_ADD_OK, side: `left`)
+    W_BTN_ADD_CANCEL = gui.button(W_ADDF, `取消`, command: `vc_add_cancel`)
+    gui.describe(W_BTN_ADD_CANCEL, name: `command add cancel`)
+    gui.pack(W_BTN_ADD_CANCEL, side: `left`, padx: 8)
+    W_DELCONF = gui.frame(W_PANEL)
+    W_DEL_TXT = gui.label(W_DELCONF, ``)
+    gui.describe(W_DEL_TXT, name: `command delete text`)
+    gui.pack(W_DEL_TXT, side: `left`, pady: 2)
+    W_BTN_DEL_YES = gui.button(W_DELCONF, `确认删除`, command: `vc_del_yes`)
+    gui.describe(W_BTN_DEL_YES, name: `command delete confirm`)
+    gui.pack(W_BTN_DEL_YES, side: `left`, padx: 8)
+    W_BTN_DEL_NO = gui.button(W_DELCONF, `取消`, command: `vc_del_no`)
+    gui.describe(W_BTN_DEL_NO, name: `command delete cancel`)
+    gui.pack(W_BTN_DEL_NO, side: `left`)
+    // 命令列表（双击 = 填入输入区，可补参数后执行——Shell ⏎/x 语义）
+    W_LIST = gui.listbox(PAGE, items: list_new(), height: 8, width: 60, selectmode: `single`, on_submit: `vc_on_pick`)
+    gui.describe(W_LIST, name: `command list`, hint: `保存的命令（预设种子 + 自定义）；双击填入输入区`)
+    gui.pack(W_LIST, side: `top`, fill: `x`, padx: 8, pady: 2)
+    // 输入区（选中命令填入、可补参数；回车 = 执行）
+    var int row_in = gui.frame(PAGE)
+    gui.pack(row_in, side: `top`, fill: `x`, padx: 8, pady: 2)
+    gui.pack(gui.label(row_in, `命令：`), side: `left`)
+    W_CMD = gui.entry(row_in, text: ``, width: 40, placeholder: `命令串（可补充参数）`, command: `vc_on_run`)
+    gui.describe(W_CMD, name: `command input`, hint: `待执行命令（回车执行）`)
+    gui.pack(W_CMD, side: `left`, fill: `x`, expand: true, padx: 4)
+    W_BTN_RUN2 = gui.button(row_in, `执行`, command: `vc_on_run`)
+    gui.describe(W_BTN_RUN2, name: `command run inline`)
+    gui.pack(W_BTN_RUN2, side: `left`)
+    // 响应区（只读 textarea，尾随，执行前清空——弹性件最后 pack）
+    W_RESP_HDR = gui.label(PAGE, `响应`)
+    gui.describe(W_RESP_HDR, name: `command resp header`)
+    gui.pack(W_RESP_HDR, side: `top`, fill: `x`, padx: 8)
+    W_RESP = gui.textarea(PAGE, text: ``, width: 60, height: 12, wrap: `none`, readonly: true)
+    gui.describe(W_RESP, name: `command response`, hint: `最近一次执行的 code/stdout/stderr（只读可复制，执行前清空）`)
+    gui.pack(W_RESP, side: `top`, fill: `both`, expand: true, padx: 8, pady: 2)
+    BUILT = 1
+    vc_show_panel(`browse`)
+    vc_refresh()
+    return PAGE
+}
+
+// ==================== 测试/装配用句柄 ====================
+
+function vc_h_list() :
+{
+    return W_LIST
+}
+
+function vc_h_cmd() :
+{
+    return W_CMD
+}
+
+function vc_h_run() :
+{
+    return W_BTN_RUN
+}
+
+function vc_h_add() :
+{
+    return W_BTN_ADD
+}
+
+function vc_h_del() :
+{
+    return W_BTN_DEL
+}
+
+function vc_h_cnt() :
+{
+    return W_CNT
+}
+
+function vc_h_resp() :
+{
+    return W_RESP
+}
+
+function vc_h_resp_hdr() :
+{
+    return W_RESP_HDR
+}
+
+function vc_h_msg() :
+{
+    return W_MSG
+}
+
+function vc_h_add_entry() :
+{
+    return W_ADD_ENTRY
+}
+
+function vc_h_add_ok() :
+{
+    return W_BTN_ADD_OK
+}
+
+function vc_h_del_lbl() :
+{
+    return W_DEL_TXT
+}
+
+function vc_h_del_yes() :
+{
+    return W_BTN_DEL_YES
+}
+
+function vc_state_get() :
+{
+    return STATE
+}
+
+function vc_resp_text() :
+{
+    if (BUILT == 0) {
+        return ``
+    }
+    return to_string(gui.text(W_RESP))
+}
+
+// ==================== 三态面板 / 消息 ====================
+
+function vc_show_panel(which) :
+{
+    gui.forget(W_MSGF)
+    gui.forget(W_ADDF)
+    gui.forget(W_DELCONF)
+    STATE = to_string(which)
+    if (STATE == `add`) {
+        gui.pack(W_ADDF, side: `left`, fill: `x`)
+        return 1
+    }
+    if (STATE == `confirm`) {
+        gui.pack(W_DELCONF, side: `left`, fill: `x`)
+        return 1
+    }
+    gui.pack(W_MSGF, side: `left`, fill: `x`)
+    return 1
+}
+
+function vc_set_msg(m) :
+{
+    var string t = to_string(m)
+    if (str_len(t) > VC_MSG_CAP) {
+        t = str_sub(t, 0, VC_MSG_CAP)
+    }
+    va.va_set_msg(t)
+    if (BUILT == 1) {
+        gui.set_text(W_MSG, t)
+        vc_show_panel(`browse`)
+    }
+    return 0
+}
+
+// ==================== 命令列表（ST 缓存 + config 持久化，Shell 同款）====================
+
+function vc_ensure_cmds() :
+{
+    if (to_int(va.va_get(`cmd_loaded`, 0)) == 1) {
+        return 0
+    }
+    va.va_set(`cmd_list`, config.config_commands_load())
+    va.va_set(`cmd_loaded`, 1)
+    return 0
+}
+
+function vc_cmds() :
+{
+    vc_ensure_cmds()
+    return va.va_cmd_list()
+}
+
+function vc_save_cmds() :
+{
+    config.config_commands_save(va.va_cmd_list())
+    return 0
+}
+
+// vc_derive_name：由命令串派生展示名（首个空格前 token；过长截断到 24 码点——Shell 同款）
+function vc_derive_name(cmd) :
+{
+    var string t = str_trim(to_string(cmd))
+    var list sp = va.va_split_first_space(t)
+    var string head = to_string(list_get(sp, 0))
+    if (str_len(head) > 24) {
+        head = str_sub(head, 0, 24)
+    }
+    return head
+}
+
+function vc_cmd_line(item) :
+{
+    return to_string(dict_get(item, `name`)) + `  ` + to_string(dict_get(item, `cmd`))
+}
+
+// ==================== 刷新（bus render tick 40ms，仅本页活动时）====================
+
+function vc_refresh() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    var list cmds = vc_cmds()
+    var list rows = list_new()
+    var int i = 0
+    while (i < list_size(cmds)) {
+        list_push(rows, vc_cmd_line(list_get(cmds, i)))
+        i = i + 1
+    }
+    if (vc_rows_eq(rows, LAST_ROWS) == 0) {
+        gui.listbox_set(W_LIST, rows)
+        LAST_ROWS = rows
+    }
+    var string cnt = `命令（` + to_string(list_size(cmds)) + ` 条）`
+    if (cnt != LAST_CNT) {
+        gui.set_text(W_CNT, cnt)
+        LAST_CNT = cnt
+    }
+    // 响应区（rpc_log 内容变才重设 + 滚到底）
+    var list rl = va.va_rpc_log()
+    var string txt = ``
+    var int j = 0
+    while (j < list_size(rl)) {
+        if (j > 0) {
+            txt = txt + `\n`
+        }
+        txt = txt + to_string(list_get(rl, j))
+        j = j + 1
+    }
+    if (txt != LAST_RESP) {
+        gui.set_text(W_RESP, txt)
+        gui.text_see(W_RESP, -1)
+        gui.set_text(W_RESP_HDR, `响应（最近 ` + to_string(list_size(rl)) + ` 行）`)
+        LAST_RESP = txt
+    }
+    return 1
+}
+
+function vc_rows_eq(list a, list b) :
+{
+    if (list_size(a) != list_size(b)) {
+        return 0
+    }
+    var int i = 0
+    while (i < list_size(a)) {
+        if (to_string(list_get(a, i)) != to_string(list_get(b, i))) {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// ==================== 执行（shfs_run 同步，SSH exec——不经 agent）====================
+
+function vc_on_run(ev) :
+{
+    return vc_run_cmd(str_trim(gui.text(W_CMD)))
+}
+
+// vc_run_cmd：清空响应缓冲 → 回显命令 → shfs_run 同步执行 → 尾随 code/stdout/stderr（Shell 同款）
+function vc_run_cmd(cmdstr) :
+{
+    var string cmd = str_trim(to_string(cmdstr))
+    va.va_set(`rpc_log`, list_new())
+    LAST_RESP = `\x00`
+    if (cmd == ``) {
+        vc_set_msg(`空命令，未执行`)
+        return 0
+    }
+    // 连接建立期拒绝（bus_connecting 守卫——同步 op 会偷 connect worker 的认证包，G2 教训）；
+    // 未连接也拒绝：实测 shfs_run 未连接路径会走到 transport_send_packet 的 `var int seq =
+    // dict_get(CONN, seq_out)` 抛类型错（CONN 无键——快照边界缺口，Shell 被 OFFLINE 页挡住
+    // 从未走到；G5 如实记录为观察项，不动快照），GUI 侧守卫先行拒绝并回显。
+    if (VC_TEST_NET != 1 and gui_bus.bus_connecting() == 1) {
+        va.va_append_rpc(`> ` + cmd)
+        va.va_append_rpc(`[拒绝] 连接建立中，请稍候`)
+        vc_set_msg(`连接建立中，请稍候`)
+        vc_refresh()
+        return 0
+    }
+    if (VC_TEST_NET != 1 and conn.conn_is_connected() != 1) {
+        va.va_append_rpc(`> ` + cmd)
+        va.va_append_rpc(`[未连接] 先建立 SSH 连接`)
+        vc_set_msg(`未连接，无法执行`)
+        vc_refresh()
+        return 0
+    }
+    va.va_append_rpc(`> ` + cmd)
+    var any r = hf.shfs_run(cmd, VC_EXEC_TIMEOUT)
+    if (type_of(r) == `notfound`) {
+        va.va_append_rpc(`[执行失败] ` + hf.shfs_last_error())
+        vc_set_msg(`执行失败`)
+        vc_refresh()
+        return 0
+    }
+    if (dict_has(r, `error`)) {
+        va.va_append_rpc(`[超时/中断]`)
+        vc_set_msg(`执行超时`)
+        vc_refresh()
+        return 0
+    }
+    var int code = to_int(dict_get(r, `exit_status`))
+    va.va_append_rpc(`[code ` + to_string(code) + `]`)
+    var string out = stream_to_str(dict_get(r, `stdout`))
+    if (str_byte_len(out) > 0) {
+        va.va_append_rpc(out)
+    }
+    if (dict_has(r, `stderr`)) {
+        var string err = stream_to_str(dict_get(r, `stderr`))
+        if (str_byte_len(err) > 0) {
+            va.va_append_rpc(err)
+        }
+    }
+    vc_set_msg(`执行完成：` + cmd)
+    vc_refresh()
+    return 1
+}
+
+// ==================== 列表交互 / 增删 ====================
+
+// 双击 = 选中命令填入输入区（可补参数，回车/执行按钮再执行——Shell vc_select 语义）
+function vc_on_pick(ev) :
+{
+    var int row = to_int(dict_get(ev, `arg`))
+    var list cmds = vc_cmds()
+    if (row < 0 or row >= list_size(cmds)) {
+        return 0
+    }
+    var dict item = list_get(cmds, row)
+    gui.set_text(W_CMD, to_string(dict_get(item, `cmd`)))
+    vc_try_focus(W_CMD)
+    vc_set_msg(`已填入输入区（可补参数后执行）：` + to_string(dict_get(item, `name`)))
+    return 1
+}
+
+function vc_try_focus(w) :
+{
+    try {
+        gui.focus(w)
+        return 1
+    } catch (e) {
+        return 0
+    }
+}
+
+function vc_on_add(ev) :
+{
+    gui.set_text(W_ADD_ENTRY, ``)
+    vc_show_panel(`add`)
+    vc_try_focus(W_ADD_ENTRY)
+    return 1
+}
+
+function vc_add_ok(ev) :
+{
+    var string c = str_trim(gui.text(W_ADD_ENTRY))
+    vc_show_panel(`browse`)
+    if (c == ``) {
+        vc_set_msg(`空命令，未保存`)
+        return 0
+    }
+    var list cmds = vc_cmds()
+    var string nm = vc_derive_name(c)
+    list_push(cmds, config.config_command_item(nm, c))
+    va.va_set(`cmd_list`, cmds)
+    vc_save_cmds()
+    LAST_ROWS = list_new()
+    vc_set_msg(`已保存：` + nm)
+    vc_refresh()
+    // 选中新命令行（方便直接执行）
+    if (BUILT == 1 and list_size(cmds) > 0) {
+        gui.listbox_select(W_LIST, list_size(cmds) - 1, true)
+    }
+    return 1
+}
+
+function vc_add_cancel(ev) :
+{
+    vc_show_panel(`browse`)
+    vc_set_msg(`已取消`)
+    return 1
+}
+
+function vc_on_del(ev) :
+{
+    var int row = to_int(gui.get_value(W_LIST))
+    var list cmds = vc_cmds()
+    if (row < 0 or row >= list_size(cmds)) {
+        vc_set_msg(`无命令可删（先在列表选择）`)
+        return 0
+    }
+    var dict item = list_get(cmds, row)
+    gui.set_text(W_DEL_TXT, `删除命令「` + to_string(dict_get(item, `name`)) + `」？`)
+    vc_show_panel(`confirm`)
+    return 1
+}
+
+function vc_del_yes(ev) :
+{
+    var int row = to_int(gui.get_value(W_LIST))
+    var list cmds = vc_cmds()
+    vc_show_panel(`browse`)
+    if (row < 0 or row >= list_size(cmds)) {
+        vc_set_msg(`无命令可删`)
+        return 0
+    }
+    var dict item = list_get(cmds, row)
+    var string nm = to_string(dict_get(item, `name`))
+    list_remove(cmds, row)
+    va.va_set(`cmd_list`, cmds)
+    vc_save_cmds()
+    LAST_ROWS = list_new()
+    vc_set_msg(`已删除：` + nm)
+    vc_refresh()
+    return 1
+}
+
+function vc_del_no(ev) :
+{
+    vc_show_panel(`browse`)
+    vc_set_msg(`已取消`)
+    return 1
+}
+
+// ==================== 协议：显隐 / 键 ====================
+
+function vc_on_show() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    vc_ensure_cmds()
+    gui_bus.bus_set_hint(`双击=填入输入区 · 回车/[执行]=SSH exec · 添加/删除=工具条 · 响应区执行前清空`)
+    vc_refresh()
+    vc_try_focus(W_LIST)
+    return 1
+}
+
+function vc_on_hide() :
+{
+    gui_bus.bus_focus_anchor()
+    return 1
+}
+
+function vc_on_reserve_key(key, mods) :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    var string k = str_lower(to_string(key))
+    var int m = to_int(mods)
+    if (k == `escape`) {
+        if (STATE != `browse`) {
+            vc_show_panel(`browse`)
+            vc_set_msg(`已取消`)
+            return 1
+        }
+        return 0
+    }
+    if (bit_and(m, 64) != 0 or bit_and(m, 256) != 0) {
+        return 0
+    }
+    if (STATE == `confirm`) {
+        // confirm 态键盘等价（y/n——真按钮仍在，automation 走按钮；view_tasks 同款）
+        if (k == `y`) {
+            vc_del_yes(null)
+            return 1
+        }
+        if (k == `n`) {
+            vc_del_no(null)
+            return 1
+        }
+        return 0
+    }
+    if (STATE != `browse`) {
+        return 0
+    }
+    // Shell 键位等价：x 执行 / a 添加 / d 删除（列表聚焦时字符被控件吃掉不会到这——锚点态可达）
+    if (k == `x`) {
+        vc_on_run(null)
+        return 1
+    }
+    if (k == `a`) {
+        vc_on_add(null)
+        return 1
+    }
+    if (k == `d`) {
+        vc_on_del(null)
+        return 1
+    }
+    return 0
+}
+
+// ==================== 测试钩子 ====================
+
+function vc_test_set_net(flag) :
+{
+    VC_TEST_NET = to_int(flag)
+    return 1
+}
+
+// 强制重载命令列表（测试换 config 路径后刷新缓存）
+function vc_test_reload() :
+{
+    va.va_set(`cmd_loaded`, 0)
+    LAST_ROWS = list_new()
+    vc_refresh()
+    return 1
+}

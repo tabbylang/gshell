@@ -140,19 +140,21 @@ fb_add_str() {     # $1=tag $2=text
     fb_add_bytes "$1" "$(text_to_dec "$2")"
 }
 
-fb_add_u8() {      # $1=tag $2=值
-    FB="$FB $1 0 0 0 1 $(( $2 % 256 ))"
+fb_add_u8() {      # $1=tag $2=值（负值按 2’s complement 归一——非法负字节会损帧）
+    _v=$(( $2 % 256 )); [ "$_v" -lt 0 ] && _v=$(( _v + 256 ))
+    FB="$FB $1 0 0 0 1 $_v"
     FC=$(( FC + 1 ))
 }
 
-fb_add_u32() {     # $1=tag $2=值
-    _v="$2"
+fb_add_u32() {     # $1=tag $2=值（负值按 u32 二进制补码归一，如 -1 → 4294967295）
+    _v=$(( $2 % 4294967296 )); [ "$_v" -lt 0 ] && _v=$(( _v + 4294967296 ))
     FB="$FB $1 0 0 0 4 $(( _v / 16777216 % 256 )) $(( _v / 65536 % 256 )) $(( _v / 256 % 256 )) $(( _v % 256 ))"
     FC=$(( FC + 1 ))
 }
 
-fb_add_u64() {     # $1=tag $2=值
+fb_add_u64() {     # $1=tag $2=值（负值钳 0：2^64 超出 sh 有符号 64 位，不做补码）
     _v="$2"
+    case "$_v" in (-*) _v=0 ;; esac
     FB="$FB $1 0 0 0 8 $(( _v / 72057594037927936 % 256 )) $(( _v / 281474976710656 % 256 )) $(( _v / 1099511627776 % 256 )) $(( _v / 4294967296 % 256 )) $(( _v / 16777216 % 256 )) $(( _v / 65536 % 256 )) $(( _v / 256 % 256 )) $(( _v % 256 ))"
     FC=$(( FC + 1 ))
 }
@@ -187,9 +189,9 @@ sub_add_bytes() {  # $1=tag $2=value dec bytes
     SUB="$SUB $_t $(( _len / 16777216 % 256 )) $(( _len / 65536 % 256 )) $(( _len / 256 % 256 )) $(( _len % 256 )) $_v"
 }
 sub_add_str() { sub_add_bytes "$1" "$(text_to_dec "$2")"; }
-sub_add_u8() { SUB="$SUB $1 0 0 0 1 $(( $2 % 256 ))"; }
-sub_add_u32() { _v="$2"; SUB="$SUB $1 0 0 0 4 $(( _v / 16777216 % 256 )) $(( _v / 65536 % 256 )) $(( _v / 256 % 256 )) $(( _v % 256 ))"; }
-sub_add_u64() { _v="$2"; SUB="$SUB $1 0 0 0 8 $(( _v / 72057594037927936 % 256 )) $(( _v / 281474976710656 % 256 )) $(( _v / 1099511627776 % 256 )) $(( _v / 4294967296 % 256 )) $(( _v / 16777216 % 256 )) $(( _v / 65536 % 256 )) $(( _v / 256 % 256 )) $(( _v % 256 ))"; }
+sub_add_u8() { _v=$(( $2 % 256 )); [ "$_v" -lt 0 ] && _v=$(( _v + 256 )); SUB="$SUB $1 0 0 0 1 $_v"; }
+sub_add_u32() { _v=$(( $2 % 4294967296 )); [ "$_v" -lt 0 ] && _v=$(( _v + 4294967296 )); SUB="$SUB $1 0 0 0 4 $(( _v / 16777216 % 256 )) $(( _v / 65536 % 256 )) $(( _v / 256 % 256 )) $(( _v % 256 ))"; }
+sub_add_u64() { _v="$2"; case "$_v" in (-*) _v=0 ;; esac; SUB="$SUB $1 0 0 0 8 $(( _v / 72057594037927936 % 256 )) $(( _v / 281474976710656 % 256 )) $(( _v / 1099511627776 % 256 )) $(( _v / 4294967296 % 256 )) $(( _v / 16777216 % 256 )) $(( _v / 65536 % 256 )) $(( _v / 256 % 256 )) $(( _v % 256 ))"; }
 
 # ==================== 帧解析（接收侧 TLV）====================
 # parse_frame $1=十进制字节文本 → 置 F_TYPE / F_MSGID / F_NFIELDS / FIELD_<tag>（value dec bytes）
@@ -460,14 +462,28 @@ on_task_start() {
     # 完整命令行（cmd + 空格拼接的 args；v1「等同手敲」简化）
     _full="$_c$_argline"
     # 包裹器：自身 $$ 即任务 pid，写 pidfile/cmd/log/exit（不依赖 wait，跨 fork 安全）。
-    #   nohup exec 语义 → $! == 包裹器 $$；位置参：$0=占位 $1=TASK_DIR $2=命令行。
+    # 包裹器：自身 $$ 即任务 pid，写 pidfile/cmd/cpid/log/exit。命令作为后台子进程跑，
+    #   TERM/INT 经 trap 转发给子进程（否则 kill 只杀包裹器、任务进程成孤儿继续跑）；
+    #   wait 被 trap 打断（>128）后再 wait 一次收子进程真实退出码写 .exit——poll_loop
+    #   据此发 NTF 终态。不 trap HUP：保留 nohup 忽略语义，agent 断连后任务存活
+    #   （重连认领孤儿路径，§8.2）。nohup exec 语义 → $! == 包裹器 $$；位置参：
+    #   $0=占位 $1=TASK_DIR $2=命令行。
     nohup sh -c '
         _d="$1"; _cmd="$2"
         _me=$$
         printf "%s\n" "$_me" > "$_d/$_me.pid"
         printf "%s\n" "$_cmd" > "$_d/$_me.cmd"
-        sh -c "$_cmd" > "$_d/$_me.log" 2>&1
-        printf "%s\n" "$?" > "$_d/$_me.exit"
+        sh -c "$_cmd" > "$_d/$_me.log" 2>&1 &
+        _c=$!
+        printf "%s\n" "$_c" > "$_d/$_me.cpid"
+        trap "kill $_c 2>/dev/null" TERM INT
+        wait "$_c"
+        _rc=$?
+        if [ "$_rc" -gt 128 ]; then
+            wait "$_c" 2>/dev/null
+            _rc=$?
+        fi
+        printf "%s\n" "$_rc" > "$_d/$_me.exit"
     ' agent "$TASK_DIR" "$_full" > /dev/null 2>&1 &
     _pid=$!
     fb_reset
@@ -511,15 +527,54 @@ on_task_log() {
     send_frame "$MSG_TASK_LOG" "$F_MSGID"
 }
 
+# 收集 $1 的直接子 pid → CH_LIST（空格分隔）。/proc 缺失（非 Linux）→ 空列表，
+# 调用方回退 .cpid 文件。ppid 取自 /proc/<pid>/stat 的 ") " 之后第 2 字段——
+# comm 可含空格/括号，必须从最后一个 ") " 右侧锚定（${var##pattern} POSIX 展开）。
+list_children() {
+    CH_LIST=""
+    [ -d /proc ] || return 0
+    _tgt="$1"
+    for _d in /proc/[0-9]*; do
+        _c=${_d#/proc/}
+        _st=$(cat "$_d/stat" 2>/dev/null) || continue
+        _r=${_st##*) }
+        set -- $_r
+        [ "${2:-}" = "$_tgt" ] && CH_LIST="$CH_LIST $_c"
+    done
+}
+
 on_task_stop() {
     _pid=$(field_u32 "$TAG_PID")
     _g=$(field_u8 "$TAG_GRACEFUL")
     case "$_pid" in (*[!0-9]*|'') send_err "$MSG_TASK_STOP" "$F_MSGID" "bad pid"; return ;; esac
     # §8.3：仅允许终止 pidfile 登记的 PID
     if [ ! -f "$TASK_DIR/$_pid.pid" ]; then send_err "$MSG_TASK_STOP" "$F_MSGID" "unregistered pid"; return; fi
-    if [ "${_g:-1}" = "0" ]; then kill -9 "$_pid" 2>/dev/null; else kill "$_pid" 2>/dev/null; fi
+    _sig=""
+    [ "${_g:-1}" = "0" ] && _sig="-9"
+    # 杀树（叶子先、包裹器最后）：dash 对 `sh -c cmd >log 2>&1 &` 不做 exec 优化
+    # （WSL 实测两进程：sh -c 层 + 本体层），任务本体常在孙层——只杀直接子会留孤儿
+    # 本体继续跑（kill -9 场景尤甚：trap 不触发）。/proc 遍历收两层后代覆盖
+    # 包裹器→sh -c→本体链；更深层（用户自行 nohup 的后台）v1 如实不追。
+    list_children "$_pid"
+    _l1="$CH_LIST"
+    _l2=""
+    for _x in $_l1; do
+        list_children "$_x"
+        _l2="$CH_LIST $_l2"
+    done
+    for _x in $_l2; do kill $_sig "$_x" 2>/dev/null; done
+    for _x in $_l1; do kill $_sig "$_x" 2>/dev/null; done
+    if [ -z "$_l1" ] && [ -f "$TASK_DIR/$_pid.cpid" ]; then
+        # 无 /proc 回退：.cpid = 包裹器记录的直接子（仅覆盖一层）
+        _cp=$(cat "$TASK_DIR/$_pid.cpid" 2>/dev/null)
+        [ -n "$_cp" ] && kill $_sig "$_cp" 2>/dev/null
+    fi
+    # 包裹器最后：其 trap/wait 收尸写 .exit（graceful）；-9 直接死由 poll_loop
+    # kill -0 探活兜底发 NTF（exit=-1）。
+    kill $_sig "$_pid" 2>/dev/null
     _rc=$?
-    rm -f "$TASK_DIR/$_pid.pid"
+    # 不删 pidfile：终态 NTF 由 poll_loop 统一收割（.exit 优先、kill -0 兜底、.ntf 防重）；
+    # 在此删除会让该任务永远不再被扫描 → 客户端任务终态永不到达（永远挂 active）。
     fb_reset
     if [ "$_rc" = "0" ]; then fb_add_u8 "$TAG_OK" 1; else fb_add_u8 "$TAG_OK" 0; fi
     send_frame "$MSG_TASK_STOP" "$F_MSGID"

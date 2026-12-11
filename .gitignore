@@ -3,3 +3,7 @@
 testcase/g3_dl/
 testcase/g3_dl2/
 testcase/g3_mock_dl/
+testcase/g5_local/
+testcase/g5_e2e_local/
+testcase/g5_mirror.json
+testcase/g5_cmds.json

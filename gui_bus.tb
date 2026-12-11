@@ -47,6 +47,14 @@ var string RESERVED_HANDLER = ``     // main 保留键回调（函数名，收 k
 var string DATA_FN = ``              // 数据上行（view_shell 函数名，收 stream）
 var string BUS_VIEW_NAME = `view_shell`  // 当前唯一实装视图（其余 G3–G5）
 
+// agent 面（G5，docs/02 §2/§4）：ping_tick 5s 周期 RTT（就绪时 agent_ping_to(2000)，
+// 主线程内联有界阻塞——继承 Shell M7.1 行为，状态栏 `[已连接] · Nms`）；
+// 远端任务日志拉取（bus_tick 内 1s 节流：active remote 任务增量 agent_task_log，
+// 终态收尾拉一次——NTF 只推状态不推日志，「日志尾随」的数据面在此）。
+var int PING_MS = -1
+var dict RLOG = dict_new()           // to_string(task id) → {pid, off, fin}
+var int RLOG_LAST_MS = 0
+
 // ==================== 注册表与协议派发 ====================
 
 // 统一视图协议（docs/02 §3）：各参数为函数名字符串，空串 = 未实现。
@@ -334,6 +342,7 @@ function bus_tick(ev) :
         fwd.fwd_poll()
         agent_client.agent_poll()
         conn.conn_keepalive_tick()
+        bus_agent_log_tick()
     }
     // post 排队失败兜底（正常路径走 bus_onpost）
     if (dict_get(CONNECT_JOB, `post_failed`) == 1 and dict_get(CONNECT_JOB, `done`) == 1) {
@@ -349,6 +358,108 @@ function bus_render_tick(ev) :
     RENDER_TICKS = RENDER_TICKS + 1
     bus_call_slot(ACTIVE, `refresh`)
     return RENDER_TICKS
+}
+
+// ==================== agent 面（G5）：RTT ping + 远端任务日志拉取 ====================
+
+function bus_ping_ms() :
+{
+    return PING_MS
+}
+
+// ping_tick（5s，docs/02 §2）：agent 就绪时 agent_ping_to(2000)——主线程内联有界阻塞
+// ≤2s（继承 Shell M7.1 行为：短超时限界，避免拖慢主循环）；未就绪/断开 → -1。
+function bus_ping_tick(ev) :
+{
+    if (conn.conn_is_connected() == 1 and bus_connecting() == 0 and agent_client.agent_is_ready() == 1) {
+        PING_MS = agent_client.agent_ping_to(2000)
+    } else {
+        PING_MS = -1
+    }
+    bus_update_status()
+    return 1
+}
+
+// 远端任务日志拉取（bus_tick 内 1s 节流）：type=remote 且 pid>0 的任务按 offset 增量
+// agent_task_log（快照内部 tasks_log_append 进环形日志 → Tasks 页尾随同源可见）。
+// 终态任务收尾再拉一次（NTF 状态回写可能早于最后一段日志），拉完置 fin 不再轮询。
+// 阻塞面：agent_task_log 为有界请求（≤10s，局域网往返通常 <10ms）；agent 未就绪/请求
+// 失败返回 -1——活动任务下一轮重试，终态任务直接收尾（避免 agent 已死时空转）。
+function bus_agent_log_tick() :
+{
+    if (agent_client.agent_is_ready() != 1) {
+        return 0
+    }
+    var int now = timestamp_ms()
+    if (now - RLOG_LAST_MS < 1000) {
+        return 0
+    }
+    RLOG_LAST_MS = now
+    var list snap = tasks.tasks_snapshot()
+    var int i = 0
+    while (i < list_size(snap)) {
+        var dict tsk = list_get(snap, i)
+        if (to_string(dict_get(tsk, `type`)) == `remote`) {
+            var int pid = to_int(dict_get(tsk, `pid`))
+            var int tid = to_int(dict_get(tsk, `id`))
+            if (pid > 0) {
+                var string key = to_string(tid)
+                var any stv = dict_get(RLOG, key)
+                if (type_of(stv) == `notfound`) {
+                    var dict st0 = dict_new()
+                    dict_set(st0, `pid`, pid)
+                    dict_set(st0, `off`, 0)
+                    dict_set(st0, `fin`, 0)
+                    dict_set(RLOG, key, st0)
+                    stv = st0
+                }
+                var dict st = stv
+                if (to_int(dict_get(st, `fin`)) != 1 and to_int(dict_get(st, `pid`)) == pid) {
+                    var string tstate = to_string(dict_get(tsk, `state`))
+                    var int noff = agent_client.agent_task_log(pid, to_int(dict_get(st, `off`)))
+                    if (noff >= 0) {
+                        dict_set(st, `off`, noff)
+                        if (tstate != `active` and tstate != `queued`) {
+                            dict_set(st, `fin`, 1)
+                        }
+                    } else {
+                        if (tstate != `active` and tstate != `queued`) {
+                            dict_set(st, `fin`, 1)
+                        }
+                    }
+                }
+            }
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// 会话结束复位（main.on_session_end 调用）：RTT 与日志拉取状态随连接作废
+function bus_session_reset() :
+{
+    PING_MS = -1
+    dict_clear(RLOG)
+    RLOG_LAST_MS = 0
+    bus_update_status()
+    return 1
+}
+
+// 调试接口（E2E 定位用）：RLOG 拉取状态序列化 `tid:pid/off/fin;…`
+function bus_dbg_rlog() :
+{
+    var string out = ``
+    var list keys = str_split(dict_keys(RLOG), `,`)
+    var int i = 0
+    while (i < list_size(keys)) {
+        var string k = to_string(list_get(keys, i))
+        var any stv = dict_get(RLOG, k)
+        if (type_of(stv) == `dict`) {
+            out = out + k + `:` + to_string(dict_get(stv, `pid`)) + `/` + to_string(dict_get(stv, `off`)) + `/` + to_string(dict_get(stv, `fin`)) + `;`
+        }
+        i = i + 1
+    }
+    return out
 }
 
 function bus_tick_count() :
@@ -367,6 +478,7 @@ function bus_start(status_lbl, hint_lbl) :
     HINT_LBL = hint_lbl
     gui.every(30, `bus_tick`)
     gui.every(40, `bus_render_tick`)   // render_flush ≥33ms（docs/02 §2）
+    gui.every(5000, `bus_ping_tick`)   // agent RTT（docs/02 §2：5s 周期，就绪时 2s 限界）
     return 1
 }
 
@@ -377,6 +489,10 @@ function bus_status_text() :
     var string s = ``
     if (conn.conn_is_connected() == 1) {
         s = `● 已连接`
+        // RTT（G5：agent 就绪时 ping_tick 5s 刷新；未就绪/失败不显示——Shell M7.1 口径）
+        if (PING_MS >= 0) {
+            s = s + ` · ` + to_string(PING_MS) + `ms`
+        }
     } else {
         s = `● 未连接`
     }

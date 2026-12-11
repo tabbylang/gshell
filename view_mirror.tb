@@ -1,0 +1,1177 @@
+// view_mirror.tb — Mirror 页（docs/03 §5，G5）：本地 ⇄ 远端目录镜像/同步 GUI。
+//
+// 布局：agent 状态行 → 面板容器（降级帧 / 功能帧二选一）→ 消息行。功能帧 =
+//   本地目录行（entry + [选择…] 原生 folder 对话框，经 gui_bus 串行队列——N5 注入模式可测）+
+//   远端目录行（entry + [浏览…] 页内浏览态：sftp/shfs 列目录、双击进入、[选定此目录]）+
+//   模式 radio 组（双向/镜像上传/镜像下载）+ 工具条（[diff 预览][应用][取本地][取远端]）+
+//   主体三态容器（diff listbox / 远端浏览帧 / confirm 帧，单帧只显示其一——docs/02 §6 页内态
+//   纪律，gui.dialog 不可嵌套且对 automation 不友好）。
+// 数据面：diff = agent_sync_manifest(远端, 阻塞≤15s) + agent_local_manifest(本地遍历) +
+//   上次续传状态（agent_sync_load_state）→ agent_sync_diff（三方裁决纯函数，快照）；
+//   应用 = 逐条按 action 搬运：upload/download → agent_sync_upload/download（SFTP 优先回退
+//   shfs，任务注册表可见——进度进 Tasks 页）；delete_remote → agent_sync_apply；
+//   delete_local → file_delete；完成后 agent_sync_save_state 存续传状态。
+// 冲突逐条选边（docs/03 §5，GUI 新能力，N4 绕行）：listbox 行无内嵌控件——选中冲突行 →
+//   [取本地]/[取远端] 按钮把该项裁决记入 CHOICES（path → local/remote），行文本随之标注
+//   （!冲突→取本地 等）；应用时按选边执行（upload/download），未选边的冲突项跳过（Shell 语义）。
+// agent 生命周期：连接即部署由 main.on_connect_done 触发（agent_connect 幂等）；本页 on_show
+//   兜底惰性部署（Shell on_focus 语义）。缺席 → 整页降级为部署指引（[一键部署][重试] =
+//   Shell b/r 键的 GUI 等价）；deploying/starting → 进度提示；caps 缺 sync → 功能帧提示
+//   「该 agent 未提供」+ 按钮禁用（va_family_ok，agent 基座逻辑照 Shell M6.2）。
+// 按主机持久化：local_dir/remote_dir/sync_mode 以 host 为键存 ~/.myssh/mirror.json
+//   （config 快照 config_mirror_get/save）；main 连接建立后 vm_set_conn_host 注入，on_show 首载。
+// 阻塞纪律（G3 同款裁决）：agent 同步请求与 sftp/shfs 浏览为主线程直调（docs/02 §3 下行既定），
+//   上界 = op 超时；连接建立期一律拒绝（bus_connecting 守卫——G2 单读者教训）。
+
+use gui
+use gui_bus
+use agent_ui as va
+use agent_client as ac
+use config
+use sftp as s
+use shfs as hf
+use tasks
+use ssh_conn as conn
+
+const int VM_TIMEOUT = 15000
+const int VM_MSG_CAP = 160
+
+var int PAGE = 0
+var int BUILT = 0
+var int W_AST = 0                 // agent 状态行
+var int W_PANEL = 0               // 降级帧/功能帧容器
+var int W_DOWN = 0                // 降级帧（缺席/连接中）
+var int W_DOWN_TITLE = 0
+var int W_DOWN_TXT = 0
+var int W_BTN_DEPLOY = 0
+var int W_BTN_RETRY = 0
+var int W_FUNC = 0                // 功能帧（ready）
+var int W_LDIR = 0
+var int W_BTN_LBROWSE = 0
+var int W_RDIR = 0
+var int W_BTN_RBROWSE = 0
+var int W_R0 = 0
+var int W_R1 = 0
+var int W_R2 = 0
+var int W_BTN_DIFF = 0
+var int W_BTN_APPLY = 0
+var int W_BTN_PICK_L = 0
+var int W_BTN_PICK_R = 0
+var int W_SUM = 0
+var int W_BODY = 0                // 主体三态容器（diff / 远端浏览 / confirm）
+var int W_DIFF = 0
+var int W_BROWSEF = 0
+var int W_BROWSE_PATH = 0
+var int W_BTN_BUP = 0
+var int W_BROWSE_LIST = 0
+var int W_BTN_BPICK = 0
+var int W_BTN_BCANCEL = 0
+var int W_CONFIRMF = 0
+var int W_CONFIRM_TXT = 0
+var int W_BTN_YES = 0
+var int W_BTN_NO = 0
+var int W_MSG = 0
+
+var string STATE = `browse`       // browse | rbrowse | confirm
+var string PANEL = ``             // down | func（agent 态面板，变才切换；空 = 尚未 pack）
+var dict CHOICES = dict_new()     // 冲突选边：path → local | remote
+var list DIFF_ROWS = list_new()   // diff listbox 行缓存（身份比对）
+var string LAST_AST = `\x00`
+var string LAST_SUM = `\x00`
+var string LAST_MSG = `\x00`
+var int LAST_READY = -1
+var int LAST_FAMILY = -1
+var string BROWSE_CWD = ``
+var list BROWSE_ENTRIES = list_new()
+var string LAST_LOCAL_DIR = ``    // 本地目录对话框初始路径记忆
+var int VM_TEST_NET = 0           // 测试钩子：1 = 跳过连接判定（离线 mock GUI 测试用）
+var dict __VM_NF_SRC = dict_new()
+
+// ==================== 装配（统一协议）====================
+
+function vm_build(page_frame) :
+{
+    PAGE = page_frame
+    if (BUILT == 1) {
+        return PAGE
+    }
+    // 固定件先 pack、弹性件后 pack（G3 纪律：反了弹性件占满 cavity，后 pack 的被挤 0 尺寸）
+    W_AST = gui.label(PAGE, `agent 缺席`)
+    gui.describe(W_AST, name: `mirror agent state`, hint: `agent 会话状态（就绪时显示版本）`)
+    gui.pack(W_AST, side: `top`, fill: `x`, padx: 8, pady: 4)
+    W_MSG = gui.label(PAGE, ``)
+    gui.describe(W_MSG, name: `mirror msg`, hint: `操作结果/错误消息`)
+    gui.pack(W_MSG, side: `bottom`, fill: `x`, padx: 8, pady: 2)
+    W_PANEL = gui.frame(PAGE)
+    gui.pack(W_PANEL, side: `top`, fill: `both`, expand: true, padx: 8)
+    // —— 降级帧（agent 非就绪：部署指引 + 一键部署/重试 = Shell b/r 键等价）——
+    W_DOWN = gui.frame(W_PANEL)
+    W_DOWN_TITLE = gui.label(W_DOWN, `agent 扩展未就绪`)
+    gui.describe(W_DOWN_TITLE, name: `mirror down title`)
+    gui.pack(W_DOWN_TITLE, side: `top`, fill: `x`, pady: 6)
+    W_DOWN_TXT = gui.label(W_DOWN, ``)
+    gui.describe(W_DOWN_TXT, name: `mirror down text`, hint: `降级说明（不依赖 agent 的功能照常可用）`)
+    gui.pack(W_DOWN_TXT, side: `top`, fill: `x`, padx: 12, pady: 2)
+    var int down_btns = gui.frame(W_DOWN)
+    gui.pack(down_btns, side: `top`, fill: `x`, padx: 12, pady: 8)
+    W_BTN_DEPLOY = gui.button(down_btns, `一键部署`, command: `vm_on_deploy`)
+    gui.describe(W_BTN_DEPLOY, name: `mirror deploy`, hint: `上传 agent.sh 到远端并启动（Shell b 键等价）`)
+    gui.pack(W_BTN_DEPLOY, side: `left`)
+    W_BTN_RETRY = gui.button(down_btns, `重试`, command: `vm_on_deploy`)
+    gui.describe(W_BTN_RETRY, name: `mirror retry`, hint: `重试连接 agent（Shell r 键等价）`)
+    gui.pack(W_BTN_RETRY, side: `left`, padx: 8)
+    gui.pack(gui.label(W_DOWN, `不依赖 agent 的功能全部可用：Shell 终端 · Files 传输 · Tasks 本地任务 · Ports 转发 · Command 命令控制台（SSH exec）。`), side: `top`, fill: `x`, padx: 12)
+    gui.pack(gui.label(W_DOWN, `agent 额外提供：目录镜像同步（本页）· 远端后台任务（Tasks 页新建）· 白名单 RPC。`), side: `top`, fill: `x`, padx: 12, pady: 2)
+    // —— 功能帧（ready）——
+    W_FUNC = gui.frame(W_PANEL)
+    var int row_local = gui.frame(W_FUNC)
+    gui.pack(row_local, side: `top`, fill: `x`, pady: 2)
+    gui.pack(gui.label(row_local, `本地目录：`), side: `left`)
+    W_LDIR = gui.entry(row_local, text: `./src`, width: 36, placeholder: `本地路径`, command: `vm_on_dir_edit`)
+    gui.describe(W_LDIR, name: `mirror local dir`, hint: `本地目录（回车生效；或点[选择…]走原生目录对话框）`)
+    gui.pack(W_LDIR, side: `left`, fill: `x`, expand: true, padx: 4)
+    W_BTN_LBROWSE = gui.button(row_local, `选择…`, command: `vm_on_lbrowse`)
+    gui.describe(W_BTN_LBROWSE, name: `mirror local browse`, hint: `原生目录选择对话框`)
+    gui.pack(W_BTN_LBROWSE, side: `left`)
+    var int row_remote = gui.frame(W_FUNC)
+    gui.pack(row_remote, side: `top`, fill: `x`, pady: 2)
+    gui.pack(gui.label(row_remote, `远端目录：`), side: `left`)
+    W_RDIR = gui.entry(row_remote, text: `~/app/src`, width: 36, placeholder: `远端路径`, command: `vm_on_dir_edit`)
+    gui.describe(W_RDIR, name: `mirror remote dir`, hint: `远端目录（回车生效；或点[浏览…]页内浏览）`)
+    gui.pack(W_RDIR, side: `left`, fill: `x`, expand: true, padx: 4)
+    W_BTN_RBROWSE = gui.button(row_remote, `浏览…`, command: `vm_on_rbrowse`)
+    gui.describe(W_BTN_RBROWSE, name: `mirror remote browse`, hint: `页内浏览远端目录（sftp/shfs）`)
+    gui.pack(W_BTN_RBROWSE, side: `left`)
+    var int row_mode = gui.frame(W_FUNC)
+    gui.pack(row_mode, side: `top`, fill: `x`, pady: 2)
+    gui.pack(gui.label(row_mode, `模式：`), side: `left`)
+    W_R0 = gui.radio(row_mode, `双向`, `vmmode`, value: `0`, checked: true, command: `vm_on_mode`)
+    gui.describe(W_R0, name: `mirror mode twoway`, hint: `双向同步（三方裁决，冲突需选边）`)
+    gui.pack(W_R0, side: `left`, padx: 4)
+    W_R1 = gui.radio(row_mode, `镜像上传`, `vmmode`, value: `1`, command: `vm_on_mode`)
+    gui.describe(W_R1, name: `mirror mode up`, hint: `本地为权威：远端多出的文件被删除`)
+    gui.pack(W_R1, side: `left`, padx: 4)
+    W_R2 = gui.radio(row_mode, `镜像下载`, `vmmode`, value: `2`, command: `vm_on_mode`)
+    gui.describe(W_R2, name: `mirror mode down`, hint: `远端为权威：本地多出的文件被删除`)
+    gui.pack(W_R2, side: `left`, padx: 4)
+    var int row_tools = gui.frame(W_FUNC)
+    gui.pack(row_tools, side: `top`, fill: `x`, pady: 2)
+    W_BTN_DIFF = gui.button(row_tools, `diff 预览`, command: `vm_on_diff`)
+    gui.describe(W_BTN_DIFF, name: `mirror diff`, hint: `生成差异预览（远端 SYNC_MANIFEST + 本地遍历 + 上次同步状态）`)
+    gui.pack(W_BTN_DIFF, side: `left`)
+    W_BTN_APPLY = gui.button(row_tools, `应用`, command: `vm_on_apply`)
+    gui.describe(W_BTN_APPLY, name: `mirror apply`, hint: `按预览结果搬运（有删除项时页内确认；进度进 Tasks 页）`)
+    gui.pack(W_BTN_APPLY, side: `left`, padx: 8)
+    W_BTN_PICK_L = gui.button(row_tools, `取本地`, command: `vm_pick_local`)
+    gui.describe(W_BTN_PICK_L, name: `mirror pick local`, hint: `选中冲突项裁决为「本地覆盖远端」`)
+    gui.pack(W_BTN_PICK_L, side: `left`)
+    W_BTN_PICK_R = gui.button(row_tools, `取远端`, command: `vm_pick_remote`)
+    gui.describe(W_BTN_PICK_R, name: `mirror pick remote`, hint: `选中冲突项裁决为「远端覆盖本地」`)
+    gui.pack(W_BTN_PICK_R, side: `left`, padx: 8)
+    W_SUM = gui.label(row_tools, `（未预览）`)
+    gui.describe(W_SUM, name: `mirror summary`, hint: `差异摘要（上传/下载/删除/冲突/跳过 计数）`)
+    gui.pack(W_SUM, side: `right`)
+    // 主体三态容器（diff / 远端浏览 / confirm——单帧只显示其一）
+    W_BODY = gui.frame(W_FUNC)
+    gui.pack(W_BODY, side: `top`, fill: `both`, expand: true, pady: 2)
+    W_DIFF = gui.listbox(W_BODY, items: list_new(), height: 14, width: 60, selectmode: `single`)
+    gui.describe(W_DIFF, name: `mirror diff list`, hint: `差异预览（动作标记 路径 本地/远端大小）；冲突行选中后用[取本地]/[取远端]选边`)
+    W_BROWSEF = gui.frame(W_BODY)
+    var int brow_path = gui.frame(W_BROWSEF)
+    gui.pack(brow_path, side: `top`, fill: `x`)
+    W_BROWSE_PATH = gui.entry(brow_path, text: ``, width: 40, placeholder: `远端路径（回车跳转）`, command: `vm_browse_goto`)
+    gui.describe(W_BROWSE_PATH, name: `mirror browse path`)
+    gui.pack(W_BROWSE_PATH, side: `left`, fill: `x`, expand: true)
+    W_BTN_BUP = gui.button(brow_path, `↑`, command: `vm_browse_up`)
+    gui.describe(W_BTN_BUP, name: `mirror browse up`)
+    gui.pack(W_BTN_BUP, side: `left`, padx: 4)
+    W_BROWSE_LIST = gui.listbox(W_BROWSEF, items: list_new(), height: 10, width: 56, selectmode: `single`, on_submit: `vm_browse_submit`)
+    gui.describe(W_BROWSE_LIST, name: `mirror browse list`, hint: `双击目录进入；[选定此目录]把当前路径填入远端目录`)
+    gui.pack(W_BROWSE_LIST, side: `top`, fill: `both`, expand: true, pady: 2)
+    var int brow_btns = gui.frame(W_BROWSEF)
+    gui.pack(brow_btns, side: `top`, fill: `x`)
+    W_BTN_BPICK = gui.button(brow_btns, `选定此目录`, command: `vm_browse_pick`)
+    gui.describe(W_BTN_BPICK, name: `mirror browse pick`)
+    gui.pack(W_BTN_BPICK, side: `left`)
+    W_BTN_BCANCEL = gui.button(brow_btns, `取消`, command: `vm_browse_cancel`)
+    gui.describe(W_BTN_BCANCEL, name: `mirror browse cancel`)
+    gui.pack(W_BTN_BCANCEL, side: `left`, padx: 8)
+    W_CONFIRMF = gui.frame(W_BODY)
+    W_CONFIRM_TXT = gui.label(W_CONFIRMF, ``)
+    gui.describe(W_CONFIRM_TXT, name: `mirror confirm text`)
+    gui.pack(W_CONFIRM_TXT, side: `top`, fill: `x`, pady: 6)
+    var int conf_btns = gui.frame(W_CONFIRMF)
+    gui.pack(conf_btns, side: `top`, fill: `x`)
+    W_BTN_YES = gui.button(conf_btns, `确认应用`, command: `vm_confirm_yes`)
+    gui.describe(W_BTN_YES, name: `mirror confirm yes`)
+    gui.pack(W_BTN_YES, side: `left`)
+    W_BTN_NO = gui.button(conf_btns, `取消`, command: `vm_confirm_no`)
+    gui.describe(W_BTN_NO, name: `mirror confirm no`)
+    gui.pack(W_BTN_NO, side: `left`, padx: 8)
+    BUILT = 1
+    vm_show_state(`browse`)
+    vm_show_panel(`down`)
+    vm_refresh()
+    return PAGE
+}
+
+// ==================== 测试/装配用句柄 ====================
+
+function vm_h_ast() :
+{
+    return W_AST
+}
+
+function vm_h_ldir() :
+{
+    return W_LDIR
+}
+
+function vm_h_rdir() :
+{
+    return W_RDIR
+}
+
+function vm_h_radio(mode) :
+{
+    if (to_int(mode) == 1) {
+        return W_R1
+    }
+    if (to_int(mode) == 2) {
+        return W_R2
+    }
+    return W_R0
+}
+
+function vm_h_diff() :
+{
+    return W_BTN_DIFF
+}
+
+function vm_h_apply() :
+{
+    return W_BTN_APPLY
+}
+
+function vm_h_pick_l() :
+{
+    return W_BTN_PICK_L
+}
+
+function vm_h_pick_r() :
+{
+    return W_BTN_PICK_R
+}
+
+function vm_h_list() :
+{
+    return W_DIFF
+}
+
+function vm_h_sum() :
+{
+    return W_SUM
+}
+
+function vm_h_msg() :
+{
+    return W_MSG
+}
+
+function vm_h_deploy() :
+{
+    return W_BTN_DEPLOY
+}
+
+function vm_h_retry() :
+{
+    return W_BTN_RETRY
+}
+
+function vm_h_lbrowse() :
+{
+    return W_BTN_LBROWSE
+}
+
+function vm_h_rbrowse() :
+{
+    return W_BTN_RBROWSE
+}
+
+function vm_h_browse_list() :
+{
+    return W_BROWSE_LIST
+}
+
+function vm_h_browse_path() :
+{
+    return W_BROWSE_PATH
+}
+
+function vm_h_browse_pick() :
+{
+    return W_BTN_BPICK
+}
+
+function vm_h_browse_up() :
+{
+    return W_BTN_BUP
+}
+
+function vm_h_confirm_lbl() :
+{
+    return W_CONFIRM_TXT
+}
+
+function vm_h_yes() :
+{
+    return W_BTN_YES
+}
+
+function vm_h_no() :
+{
+    return W_BTN_NO
+}
+
+function vm_h_down() :
+{
+    return W_DOWN
+}
+
+function vm_h_func() :
+{
+    return W_FUNC
+}
+
+function vm_state_get() :
+{
+    return STATE
+}
+
+function vm_panel_get() :
+{
+    return PANEL
+}
+
+function vm_msg_get() :
+{
+    return to_string(gui.text(W_MSG))
+}
+
+function vm_choice_get(path) :
+{
+    var any cv = dict_get(CHOICES, to_string(path))
+    if (type_of(cv) == `notfound`) {
+        return ``
+    }
+    return to_string(cv)
+}
+
+// ==================== 消息 / 面板 / 三态切换 ====================
+
+function vm_set_msg(m) :
+{
+    var string t = to_string(m)
+    if (str_len(t) > VM_MSG_CAP) {
+        t = str_sub(t, 0, VM_MSG_CAP)
+    }
+    va.va_set_msg(t)
+    if (BUILT == 1 && gui.text(W_MSG) != t) {
+        gui.set_text(W_MSG, t)
+        LAST_MSG = t
+    }
+    return 0
+}
+
+// 降级帧/功能帧切换（agent 态变化才动 pack）
+function vm_show_panel(which) :
+{
+    if (PANEL == to_string(which)) {
+        return 0
+    }
+    PANEL = to_string(which)
+    gui.forget(W_DOWN)
+    gui.forget(W_FUNC)
+    if (PANEL == `func`) {
+        gui.pack(W_FUNC, side: `top`, fill: `both`, expand: true)
+    } else {
+        gui.pack(W_DOWN, side: `top`, fill: `both`, expand: true)
+    }
+    return 1
+}
+
+// 主体三态切换（diff / 远端浏览 / confirm——view_tasks 同款单帧互换）
+function vm_show_state(which) :
+{
+    gui.forget(W_DIFF)
+    gui.forget(W_BROWSEF)
+    gui.forget(W_CONFIRMF)
+    STATE = to_string(which)
+    if (STATE == `rbrowse`) {
+        gui.pack(W_BROWSEF, side: `top`, fill: `both`, expand: true)
+        return 1
+    }
+    if (STATE == `confirm`) {
+        gui.pack(W_CONFIRMF, side: `top`, fill: `both`, expand: true)
+        return 1
+    }
+    gui.pack(W_DIFF, side: `top`, fill: `both`, expand: true)
+    return 1
+}
+
+// ==================== 网络守卫（G3 同款：连接建立期拒绝——G2 单读者教训）====================
+
+function vm_net_ok() :
+{
+    if (VM_TEST_NET == 1) {
+        return 1
+    }
+    if (gui_bus.bus_connecting() == 1) {
+        vm_set_msg(`连接建立中，请稍候`)
+        return 0
+    }
+    if (conn.conn_is_connected() != 1) {
+        vm_set_msg(`未连接，无法操作`)
+        return 0
+    }
+    return 1
+}
+
+// ==================== 刷新（bus render tick 40ms，仅本页活动时）====================
+
+function vm_refresh() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    var dict ast = ac.agent_state()
+    var string state = to_string(dict_get(ast, `state`))
+    var int ready = to_int(dict_get(ast, `ready`))
+    // 状态行（变才写）
+    var string title = va.va_title(ast)
+    var string err = to_string(dict_get(ast, `error`))
+    if (state != `ready` and err != ``) {
+        title = title + `（` + err + `）`
+    }
+    if (title != LAST_AST) {
+        gui.set_text(W_AST, title)
+        LAST_AST = title
+    }
+    // 面板切换（ready 变化才动）
+    if (ready != LAST_READY) {
+        LAST_READY = ready
+        if (ready == 1) {
+            vm_show_panel(`func`)
+        } else {
+            vm_show_panel(`down`)
+        }
+    }
+    // 降级帧文案（deploying/starting 进度提示）
+    if (ready != 1) {
+        var string dtxt = ``
+        if (state == `absent`) {
+            dtxt = `一键部署会把 agent.sh 上传到远端 ~/.myssh-agent/ 并启动（需要远端有 POSIX sh）。`
+        }
+        if (state == `deploying`) {
+            dtxt = `正在上传 agent.sh 到远端 ~/.myssh-agent/ …（SFTP 优先，无 SFTP 子系统回退 shell 上传）`
+        }
+        if (state == `starting`) {
+            dtxt = `正在启动远端 agent 并等待握手（HELLO）…（长时间无响应将自动回退缺席）`
+        }
+        if (dtxt != `` and gui.text(W_DOWN_TXT) != dtxt) {
+            gui.set_text(W_DOWN_TXT, dtxt)
+        }
+        var string dtitle = `agent 扩展 ` + va.va_state_disp(state)
+        if (gui.text(W_DOWN_TITLE) != dtitle) {
+            gui.set_text(W_DOWN_TITLE, dtitle)
+        }
+    }
+    if (ready != 1) {
+        return 1
+    }
+    // caps gate：功能族缺 sync → 提示 + 禁用（agent 基座逻辑照 Shell M6.2）
+    var int fam = va.va_family_ok(`sync`)
+    if (fam != LAST_FAMILY) {
+        LAST_FAMILY = fam
+        if (fam == 1) {
+            gui.config(W_BTN_DIFF, `enabled`, true)
+            gui.config(W_SUM, `text`, LAST_SUM)
+        } else {
+            gui.config(W_BTN_DIFF, `enabled`, false)
+            gui.config(W_BTN_APPLY, `enabled`, false)
+            gui.set_text(W_SUM, `该 agent 未提供同步（缺 sync 能力）`)
+        }
+    }
+    if (fam != 1) {
+        return 1
+    }
+    // 摘要行（变才写；diff 渲染在动作处主动做，非每帧）
+    var string sum = `（未预览）`
+    if (to_int(va.va_get(`diff_ready`, 0)) == 1) {
+        sum = vm_summary_text()
+    }
+    if (sum != LAST_SUM) {
+        gui.set_text(W_SUM, sum)
+        LAST_SUM = sum
+    }
+    return 1
+}
+
+// vm_summary_text：摘要 = 原始 diff 计数 + 冲突选边进度（已裁决 n/m）
+function vm_summary_text() :
+{
+    var list dl = va.va_diff_list()
+    var list c = va.va_diff_counts(dl)
+    var int conf = to_int(list_get(c, 3))
+    var string sumtxt = `上传 ` + to_string(list_get(c, 0)) + `  下载 ` + to_string(list_get(c, 1)) + `  删除 ` + to_string(list_get(c, 2)) + `  冲突 ` + to_string(conf) + `  跳过 ` + to_string(list_get(c, 4))
+    if (conf > 0) {
+        sumtxt = sumtxt + `（已选边 ` + to_string(dict_size(CHOICES)) + `/` + to_string(conf) + `）`
+    }
+    return sumtxt
+}
+
+// ==================== diff 渲染（含选边标注）====================
+
+// vm_effective_action：条目 → 生效动作（冲突项按 CHOICES 覆盖：local→upload / remote→download；
+//   未选边保持 conflict = 应用时跳过，Shell 语义）
+function vm_effective_action(entry) :
+{
+    var string a = to_string(dict_get(entry, `action`))
+    if (a != `conflict`) {
+        return a
+    }
+    var any cv = dict_get(CHOICES, to_string(dict_get(entry, `path`)))
+    if (type_of(cv) == `notfound`) {
+        return `conflict`
+    }
+    if (to_string(cv) == `local`) {
+        return `upload`
+    }
+    if (to_string(cv) == `remote`) {
+        return `download`
+    }
+    return `skip`
+}
+
+// vm_render_diff：diff_list → listbox 行（选边标注随行；行身份比对变才重建）
+function vm_render_diff() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    var list dl = va.va_diff_list()
+    var list rows = list_new()
+    var int i = 0
+    while (i < list_size(dl)) {
+        var dict e = list_get(dl, i)
+        var string eff = vm_effective_action(e)
+        var string mark = ``
+        if (to_string(dict_get(e, `action`)) == `conflict`) {
+            if (eff == `upload`) {
+                mark = `!冲突→取本地`
+            } else if (eff == `download`) {
+                mark = `!冲突→取远端`
+            } else if (eff == `skip`) {
+                mark = `!冲突→跳过`
+            } else {
+                mark = `!冲突（待选边）`
+            }
+            var string path = to_string(dict_get(e, `path`))
+            var string ls = va.va_size_disp(dict_get(e, `local_size`))
+            var string rs = va.va_size_disp(dict_get(e, `remote_size`))
+            list_push(rows, mark + `  ` + path + `  本地 ` + ls + `  远端 ` + rs)
+        } else {
+            list_push(rows, va.va_diff_line(e, ``))
+        }
+        i = i + 1
+    }
+    if (vm_rows_eq(rows, DIFF_ROWS) == 0) {
+        gui.listbox_set(W_DIFF, rows)
+        DIFF_ROWS = rows
+    }
+    var string sumtxt = vm_summary_text()
+    if (sumtxt != LAST_SUM) {
+        gui.set_text(W_SUM, sumtxt)
+        LAST_SUM = sumtxt
+    }
+    return 1
+}
+
+function vm_rows_eq(list a, list b) :
+{
+    if (list_size(a) != list_size(b)) {
+        return 0
+    }
+    var int i = 0
+    while (i < list_size(a)) {
+        if (to_string(list_get(a, i)) != to_string(list_get(b, i))) {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// 选中行 → diff 条目 | nf
+function vm_selected_entry() :
+{
+    var int row = to_int(gui.get_value(W_DIFF))
+    var list dl = va.va_diff_list()
+    if (row < 0 or row >= list_size(dl)) {
+        return dict_get(__VM_NF_SRC, `__vm_missing__`)
+    }
+    return list_get(dl, row)
+}
+
+// ==================== 动作：目录 / 模式 ====================
+
+function vm_on_dir_edit(ev) :
+{
+    // entry 回车：目录生效（清旧预览）+ 落盘
+    dict_clear(CHOICES)
+    va.va_set(`diff_ready`, 0)
+    va.va_set(`diff_list`, list_new())
+    DIFF_ROWS = list_new()
+    if (BUILT == 1) {
+        gui.listbox_set(W_DIFF, list_new())
+        LAST_SUM = `\x00`
+    }
+    vm_save_host_settings()
+    vm_set_msg(`目录已设置：` + str_trim(gui.text(W_LDIR)) + ` ⇄ ` + str_trim(gui.text(W_RDIR)) + `（点 [diff 预览] 生成差异）`)
+    return 1
+}
+
+// 本地目录：原生 folder 对话框（经 gui_bus 串行队列——N5 注入模式可测）
+function vm_on_lbrowse(ev) :
+{
+    var string init = LAST_LOCAL_DIR
+    if (init == ``) {
+        init = str_trim(gui.text(W_LDIR))
+    }
+    gui_bus.bus_file_dialog(`vm_fd_local`, `folder`, false, init)
+    return 1
+}
+
+function vm_fd_local(ev) :
+{
+    if (to_string(dict_get(ev, `status`)) != `ok`) {
+        vm_set_msg(`已取消目录选择`)
+        return 0
+    }
+    var any paths = dict_get(ev, `paths`)
+    if (type_of(paths) != `list` or list_size(paths) == 0) {
+        vm_set_msg(`已取消目录选择`)
+        return 0
+    }
+    var string p = to_string(list_get(paths, 0))
+    LAST_LOCAL_DIR = p
+    gui.set_text(W_LDIR, p)
+    vm_on_dir_edit(null)
+    return 1
+}
+
+function vm_on_mode(ev) :
+{
+    var int m = to_int(gui.get_value(W_R0))
+    va.va_set(`sync_mode`, m)
+    va.va_set(`diff_ready`, 0)
+    dict_clear(CHOICES)
+    LAST_SUM = `\x00`
+    vm_save_host_settings()
+    vm_set_msg(`同步模式：` + va.va_mode_disp(m) + `（重新 [diff 预览] 生效）`)
+    return 1
+}
+
+// ==================== 动作：diff 预览 ====================
+
+function vm_on_diff(ev) :
+{
+    if (vm_net_ok() != 1) {
+        return 0
+    }
+    var dict ast = ac.agent_state()
+    if (to_string(dict_get(ast, `state`)) != `ready`) {
+        vm_set_msg(`agent 未就绪，无法预览`)
+        return 0
+    }
+    if (va.va_family_ok(`sync`) != 1) {
+        vm_set_msg(`该 agent 未提供同步（缺 sync 能力）`)
+        return 0
+    }
+    var string ld = str_trim(gui.text(W_LDIR))
+    var string rd = str_trim(gui.text(W_RDIR))
+    if (ld == `` or rd == ``) {
+        vm_set_msg(`本地/远端目录不能为空`)
+        return 0
+    }
+    vm_set_msg(`正在生成差异预览…`)
+    var any remote = ac.agent_sync_manifest(rd, va.VA_SYNC_DEPTH)
+    if (type_of(remote) == `notfound`) {
+        vm_set_msg(`远端清单获取失败`)
+        return 0
+    }
+    var list local = ac.agent_local_manifest(ld, va.VA_SYNC_DEPTH)
+    var list last = va.va_load_last()
+    var int mode = to_int(va.va_get(`sync_mode`, 0))
+    var list dl = ac.agent_sync_diff(local, remote, last, mode)
+    va.va_set(`diff_list`, dl)
+    va.va_set(`diff_ready`, 1)
+    dict_clear(CHOICES)
+    vm_render_diff()
+    var int n = 0
+    for each (e in dl) {
+        if (to_string(dict_get(e, `action`)) != `skip`) {
+            n = n + 1
+        }
+    }
+    if (n == 0) {
+        vm_set_msg(`两端一致，无差异`)
+    } else {
+        vm_set_msg(`差异预览：` + va.va_diff_summary(dl))
+    }
+    return 1
+}
+
+// ==================== 动作：冲突选边（docs/03 §5「逐条选边」的 N4 落地）====================
+
+function vm_pick_local(ev) :
+{
+    return vm_pick_side(`local`)
+}
+
+function vm_pick_remote(ev) :
+{
+    return vm_pick_side(`remote`)
+}
+
+function vm_pick_side(which) :
+{
+    var any e = vm_selected_entry()
+    if (type_of(e) == `notfound`) {
+        vm_set_msg(`先在 diff 列表选择冲突项`)
+        return 0
+    }
+    if (to_string(dict_get(e, `action`)) != `conflict`) {
+        vm_set_msg(`所选不是冲突项（仅冲突需选边）`)
+        return 0
+    }
+    var string path = to_string(dict_get(e, `path`))
+    dict_set(CHOICES, path, to_string(which))
+    vm_render_diff()
+    var string wn = `取本地（上传覆盖远端）`
+    if (to_string(which) == `remote`) {
+        wn = `取远端（下载覆盖本地）`
+    }
+    vm_set_msg(`冲突 ` + path + ` → ` + wn)
+    return 1
+}
+
+// ==================== 动作：应用 ====================
+
+function vm_on_apply(ev) :
+{
+    if (to_int(va.va_get(`diff_ready`, 0)) != 1) {
+        vm_set_msg(`请先生成差异预览`)
+        return 0
+    }
+    if (vm_net_ok() != 1) {
+        return 0
+    }
+    // 生效动作口径的删除计数（选边不产生删除，delete_* 项才要确认）
+    var list dl = va.va_diff_list()
+    var int del = 0
+    var int i = 0
+    while (i < list_size(dl)) {
+        var string eff = vm_effective_action(list_get(dl, i))
+        if (eff == `delete_remote` or eff == `delete_local`) {
+            del = del + 1
+        }
+        i = i + 1
+    }
+    if (del > 0) {
+        gui.set_text(W_CONFIRM_TXT, `应用同步将删除 ` + to_string(del) + ` 个文件（远端或本地），确认？`)
+        vm_show_state(`confirm`)
+        return 1
+    }
+    return vm_do_apply()
+}
+
+// vm_do_apply：逐条按生效动作搬运（字节面走 SFTP/shfs 任务化；删除远端走 SYNC_APPLY；
+//   删除本地走 file_delete）→ 存续传状态。返回消息文本（同 Shell vm_do_apply 语义）。
+function vm_do_apply() :
+{
+    var dict ast = ac.agent_state()
+    if (to_string(dict_get(ast, `state`)) != `ready`) {
+        vm_set_msg(`agent 未就绪，无法应用`)
+        return 0
+    }
+    var list dl = va.va_diff_list()
+    var string ld = str_trim(gui.text(W_LDIR))
+    var string rd = str_trim(gui.text(W_RDIR))
+    var int applied = 0
+    var int skipped = 0
+    var int failed = 0
+    var int i = 0
+    while (i < list_size(dl)) {
+        var dict e = list_get(dl, i)
+        var string a = vm_effective_action(e)
+        var string path = to_string(dict_get(e, `path`))
+        var string lp = ld + `/` + path
+        var string rp = rd + `/` + path
+        if (a == `upload`) {
+            var any upt = ac.agent_sync_upload(lp, rp)
+            if (type_of(upt) == `notfound`) {
+                failed = failed + 1
+            } else {
+                applied = applied + 1
+            }
+        }
+        if (a == `download`) {
+            var any dlt = ac.agent_sync_download(rp, lp)
+            if (type_of(dlt) == `notfound`) {
+                failed = failed + 1
+            } else {
+                applied = applied + 1
+            }
+        }
+        if (a == `delete_remote`) {
+            var any drok = ac.agent_sync_apply(ac.SYNC_OP_DELETE_REMOTE, rp)
+            if (to_int(drok) == 1) {
+                applied = applied + 1
+            } else {
+                failed = failed + 1
+            }
+        }
+        if (a == `delete_local`) {
+            file_delete(lp)
+            applied = applied + 1
+        }
+        if (a == `conflict` or a == `skip`) {
+            skipped = skipped + 1
+        }
+        i = i + 1
+    }
+    ac.agent_sync_save_state(va.va_profile(), dl)
+    va.va_set(`diff_ready`, 0)
+    LAST_SUM = `\x00`
+    vm_set_msg(`同步完成：应用 ` + to_string(applied) + ` · 跳过 ` + to_string(skipped) + ` · 失败 ` + to_string(failed) + `（传输进度见 Tasks 页）`)
+    return 1
+}
+
+function vm_confirm_yes(ev) :
+{
+    vm_show_state(`browse`)
+    return vm_do_apply()
+}
+
+function vm_confirm_no(ev) :
+{
+    vm_show_state(`browse`)
+    vm_set_msg(`已取消`)
+    return 1
+}
+
+// ==================== 远端目录页内浏览态 ====================
+
+function vm_on_rbrowse(ev) :
+{
+    if (vm_net_ok() != 1) {
+        return 0
+    }
+    var string init = str_trim(gui.text(W_RDIR))
+    if (init == ``) {
+        init = `.`
+    }
+    vm_show_state(`rbrowse`)
+    vm_browse_load(init)
+    return 1
+}
+
+// vm_browse_load：sftp 优先（realpath+opendir+readdir_all），回退 shfs（realpath+ls）——
+//   view_files 后端选择的同源逻辑（快照能力，界面不感知后端）
+function vm_browse_load(path) :
+{
+    var list built = list_new()
+    var string rpath = to_string(path)
+    if (s.sftp_is_connected() == 1 or s.sftp_connect(VM_TIMEOUT) >= 0) {
+        var any rp = s.sftp_realpath(path, VM_TIMEOUT)
+        if (type_of(rp) != `notfound`) {
+            rpath = to_string(rp)
+        }
+        var any hv = s.sftp_opendir(rpath, VM_TIMEOUT)
+        if (type_of(hv) == `notfound`) {
+            vm_set_msg(`打开目录失败：` + s.sftp_last_error())
+            return 0
+        }
+        var any ents = s.sftp_readdir_all(hv, VM_TIMEOUT)
+        s.sftp_close_handle(hv, VM_TIMEOUT)
+        if (type_of(ents) == `notfound`) {
+            vm_set_msg(`读取目录失败：` + s.sftp_last_error())
+            return 0
+        }
+        var int i = 0
+        while (i < list_size(ents)) {
+            var dict e = list_get(ents, i)
+            if (to_string(dict_get(e, `name`)) != `.`) {
+                list_push(built, e)
+            }
+            i = i + 1
+        }
+    } else {
+        rpath = to_string(hf.shfs_realpath(path, VM_TIMEOUT))
+        var any ents2 = hf.shfs_ls(rpath, VM_TIMEOUT)
+        if (type_of(ents2) == `notfound`) {
+            vm_set_msg(`列目录失败：` + hf.shfs_last_error())
+            return 0
+        }
+        var int j = 0
+        while (j < list_size(ents2)) {
+            var dict e2 = list_get(ents2, j)
+            if (to_string(dict_get(e2, `name`)) != `.`) {
+                list_push(built, e2)
+            }
+            j = j + 1
+        }
+    }
+    // 目录在前、名字序（浏览只为选目录，简化排序）
+    var list dirs = list_new()
+    var list files = list_new()
+    for each (e3 in built) {
+        if (to_int(dict_get(e3, `is_dir`)) == 1) {
+            list_push(dirs, e3)
+        } else {
+            list_push(files, e3)
+        }
+    }
+    BROWSE_ENTRIES = dirs
+    BROWSE_CWD = rpath
+    var list rows = list_new()
+    for each (d in dirs) {
+        list_push(rows, `▸ ` + to_string(dict_get(d, `name`)) + `/`)
+    }
+    for each (f in files) {
+        list_push(rows, `  ` + to_string(dict_get(f, `name`)))
+    }
+    gui.listbox_set(W_BROWSE_LIST, rows)
+    gui.set_text(W_BROWSE_PATH, rpath)
+    return 1
+}
+
+function vm_browse_join(base, name) :
+{
+    var string b = to_string(base)
+    var string n = to_string(name)
+    if (n == `..`) {
+        return vm_browse_parent(b)
+    }
+    if (str_byte_len(b) == 0) {
+        return n
+    }
+    if (str_char_at(b, str_len(b) - 1) == `/`) {
+        return b + n
+    }
+    return b + `/` + n
+}
+
+function vm_browse_parent(p) :
+{
+    var string t = to_string(p)
+    var int n = str_len(t)
+    if (n > 1 and str_char_at(t, n - 1) == `/`) {
+        t = str_sub(t, 0, n - 1)
+        n = n - 1
+    }
+    var int i = n - 1
+    while (i > 0) {
+        if (str_char_at(t, i) == `/`) {
+            return str_sub(t, 0, i)
+        }
+        i = i - 1
+    }
+    return `/`
+}
+
+function vm_browse_submit(ev) :
+{
+    // 双击：目录进入（文件忽略——浏览只为选目录）
+    var int row = to_int(dict_get(ev, `arg`))
+    if (row < 0 or row >= list_size(BROWSE_ENTRIES)) {
+        return 0
+    }
+    var dict e = list_get(BROWSE_ENTRIES, row)
+    vm_browse_load(vm_browse_join(BROWSE_CWD, to_string(dict_get(e, `name`))))
+    return 1
+}
+
+function vm_browse_goto(ev) :
+{
+    var string p = str_trim(gui.text(W_BROWSE_PATH))
+    if (p == ``) {
+        return 0
+    }
+    return vm_browse_load(p)
+}
+
+function vm_browse_up(ev) :
+{
+    return vm_browse_load(vm_browse_parent(BROWSE_CWD))
+}
+
+function vm_browse_pick(ev) :
+{
+    gui.set_text(W_RDIR, BROWSE_CWD)
+    vm_show_state(`browse`)
+    vm_on_dir_edit(null)
+    return 1
+}
+
+function vm_browse_cancel(ev) :
+{
+    vm_show_state(`browse`)
+    vm_set_msg(`已取消浏览`)
+    return 1
+}
+
+// ==================== 降级页动作（Shell b/r 键等价）====================
+
+function vm_on_deploy(ev) :
+{
+    if (vm_net_ok() != 1) {
+        return 0
+    }
+    vm_set_msg(va.va_force_connect())
+    LAST_READY = -1     // 强制 refresh 重估面板
+    vm_refresh()
+    return 1
+}
+
+// ==================== 按主机持久化（config mirror.json，Shell 同语义）====================
+
+function vm_set_conn_host(host) :
+{
+    return va.va_set_conn_host(host)
+}
+
+function vm_load_host_settings() :
+{
+    var string host = va.va_conn_host()
+    if (host == ``) {
+        return 0
+    }
+    if (to_string(va.va_get(`mirror_host_loaded`, ``)) == host) {
+        return 0
+    }
+    var dict m = config.config_mirror_get(host)
+    if (to_int(dict_get(m, `found`)) == 1 and BUILT == 1) {
+        gui.set_text(W_LDIR, to_string(dict_get(m, `local_dir`)))
+        gui.set_text(W_RDIR, to_string(dict_get(m, `remote_dir`)))
+        va.va_set(`sync_mode`, to_int(dict_get(m, `sync_mode`)))
+        gui.set_value(W_R0, to_string(dict_get(m, `sync_mode`)))
+    }
+    va.va_set(`mirror_host_loaded`, host)
+    return 1
+}
+
+function vm_save_host_settings() :
+{
+    var string host = va.va_conn_host()
+    if (host == `` or BUILT == 0) {
+        return 0
+    }
+    config.config_mirror_save(host, str_trim(gui.text(W_LDIR)), str_trim(gui.text(W_RDIR)), to_int(va.va_get(`sync_mode`, 0)))
+    return 1
+}
+
+// ==================== 协议：显隐 / 键 / 会话生命周期 ====================
+
+function vm_on_show() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    vm_load_host_settings()
+    // 惰性部署兜底（Shell on_focus 语义；「连接即部署」主路径在 main.on_connect_done）
+    if (conn.conn_is_connected() == 1 and gui_bus.bus_connecting() == 0) {
+        va.va_ensure_connect()
+    }
+    gui_bus.bus_set_hint(`diff 预览 → 冲突选边 → 应用 · 模式 radio 切向 · b/r 部署重试（缺席时）`)
+    LAST_READY = -1
+    vm_refresh()
+    return 1
+}
+
+function vm_on_hide() :
+{
+    gui_bus.bus_focus_anchor()
+    return 1
+}
+
+function vm_on_reserve_key(key, mods) :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    var string k = str_lower(to_string(key))
+    var int m = to_int(mods)
+    if (k == `escape`) {
+        if (STATE != `browse`) {
+            vm_show_state(`browse`)
+            vm_set_msg(`已取消`)
+            return 1
+        }
+        return 0
+    }
+    if (bit_and(m, 64) != 0 or bit_and(m, 256) != 0) {
+        return 0
+    }
+    var dict ast = ac.agent_state()
+    if (to_int(dict_get(ast, `ready`)) != 1) {
+        // 缺席/连接中：b/r = Shell 降级页键位
+        if (k == `b` or k == `r`) {
+            vm_on_deploy(null)
+            return 1
+        }
+        return 0
+    }
+    if (STATE != `browse`) {
+        return 0
+    }
+    if (k == `d`) {
+        vm_on_diff(null)
+        return 1
+    }
+    return 0
+}
+
+// main 挂接：新会话（连接建立）——重置 diff/选边/浏览态（host 设置由 on_show 首载）
+function vm_session_start() :
+{
+    dict_clear(CHOICES)
+    va.va_ensure()
+    va.va_set(`diff_list`, list_new())
+    va.va_set(`diff_ready`, 0)
+    DIFF_ROWS = list_new()
+    LAST_SUM = `\x00`
+    if (BUILT == 1) {
+        gui.listbox_set(W_DIFF, list_new())
+        if (STATE != `browse`) {
+            vm_show_state(`browse`)
+        }
+    }
+    return 1
+}
+
+function vm_session_end() :
+{
+    vm_session_start()
+    vm_set_msg(`会话结束`)
+    return 1
+}
+
+// ==================== 测试钩子（离线 mock GUI 测试用）====================
+
+function vm_test_set_net(flag) :
+{
+    VM_TEST_NET = to_int(flag)
+    return 1
+}

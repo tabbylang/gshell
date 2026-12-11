@@ -327,6 +327,11 @@ function tk_h_newcmd_entry() :
     return NEWCMD_ENTRY
 }
 
+function tk_h_newcmd_run() :
+{
+    return BTN_NEWCMD_RUN
+}
+
 function tk_sel_id() :
 {
     return SEL_ID

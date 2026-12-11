@@ -1,0 +1,478 @@
+// agent_ui.tb — Mirror/Command 共享基座（GUI 版，docs/00 §5 L2'；Shell agent_ui 的重写件）。
+//
+// 职责：共享状态 ST（Mirror/Command 两页的持久键单一真源）+ 与控件无关的纯助手
+//   （diff 行格式/计数/摘要、状态与模式标签、RPC 白名单解析、caps 功能族判定、
+//   续传状态读取、响应日志环形缓冲）。view_mirror / view_command 经本模块读写同一份 ST。
+//
+// 与 Shell agent_ui 的取舍（GUI 重写，非快照）：TUI 专属件（va_pad/va_window/va_emit_body/
+//   va_input_edit/va_render_notready/va_page_rows/va_move_cursor 光标导航）由 gui 原生控件
+//   接管，不再需要；数据面纯函数与状态键逐一同名同语义保留（行为对齐 Shell，测试可对照）。
+//   va_force_connect 去掉 tui_force_full（GUI 刷新走 render tick）。
+//
+// 依赖（无环）：agent_client（会话/同步/RPC 常量与高层 op）、tasks（format_bytes）。
+//   本模块不 use view_mirror / view_command，不 use gui（纯数据层，离线可测）。
+
+use agent_client as ac
+use tasks
+
+var dict ST = dict_new()
+var dict __VA_NF_SRC = dict_new()
+var int VA_SYNC_DEPTH = 30        // 本地/远端清单遍历深度（docs/03 §5，Shell §9.1 同值）
+var int VA_RPC_LOG_CAP = 200      // Command 响应日志环形上限（Shell 同值）
+
+// ==================== 惰性状态存取 ====================
+
+function va_get(key, dflt) :
+{
+    if (dict_has(ST, key)) {
+        return dict_get(ST, key)
+    }
+    return dflt
+}
+
+function va_set(key, val) :
+{
+    dict_set(ST, key, val)
+    return 0
+}
+
+function va_nf() :
+{
+    return dict_get(__VA_NF_SRC, `__va_missing__`)
+}
+
+function va_ensure() :
+{
+    if (dict_has(ST, `init`)) {
+        return 0
+    }
+    dict_set(ST, `init`, 1)
+    va_set(`msg`, ``)
+    va_set(`local_dir`, `./src`)
+    va_set(`remote_dir`, `~/app/src`)
+    va_set(`sync_mode`, 0)
+    va_set(`diff_list`, list_new())
+    va_set(`diff_ready`, 0)
+    va_set(`rpc_log`, list_new())
+    va_set(`cmd_list`, list_new())
+    va_set(`cmd_loaded`, 0)
+    return 0
+}
+
+// ==================== 纯函数（离线可测，行为对齐 Shell agent_ui）====================
+
+// va_split_first_space：按首个空格切分 → [head, tail]（无空格 → [line, ``]）
+function va_split_first_space(line) :
+{
+    var string t = to_string(line)
+    var int n = str_len(t)
+    var int i = 0
+    while (i < n) {
+        if (str_char_at(t, i) == ` `) {
+            var list r = list_new()
+            list_push(r, str_sub(t, 0, i))
+            list_push(r, str_sub(t, i + 1, n - i - 1))
+            return r
+        }
+        i = i + 1
+    }
+    var list r2 = list_new()
+    list_push(r2, t)
+    list_push(r2, ``)
+    return r2
+}
+
+// va_split_spaces：按空格切分为 token 列表（跳过空 token）——RPC argv 用
+function va_split_spaces(str) :
+{
+    var list out = list_new()
+    var list parts = str_split(to_string(str), ` `)
+    var int i = 0
+    while (i < list_size(parts)) {
+        var string p = str_trim(to_string(list_get(parts, i)))
+        if (str_byte_len(p) > 0) {
+            list_push(out, p)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// va_diff_mark：diff 动作码 → 行首标记（docs/00 §4 N4：listbox 行只有文字，用符号+中文表状态）
+function va_diff_mark(action) :
+{
+    var string a = to_string(action)
+    if (a == `upload`) {
+        return `↑上传`
+    }
+    if (a == `download`) {
+        return `↓下载`
+    }
+    if (a == `delete_remote`) {
+        return `-删远端`
+    }
+    if (a == `delete_local`) {
+        return `-删本地`
+    }
+    if (a == `conflict`) {
+        return `!冲突`
+    }
+    if (a == `skip`) {
+        return `·跳过`
+    }
+    return `?` + a
+}
+
+// va_size_disp：字节数 → 展示串（-1 表示该端不存在 → `-`）
+function va_size_disp(n) :
+{
+    var int v = to_int(n)
+    if (v < 0) {
+        return `-`
+    }
+    return tasks.format_bytes(v)
+}
+
+// va_diff_line：一条 diff 条目 → listbox 行（标记 + 路径 + 本地/远端大小；空格分隔无对齐
+//   填充——GUI 比例字体下 pad 无意义，列感靠分隔符，同 view_tasks tk_task_line 风格）
+function va_diff_line(entry, marker) :
+{
+    var string path = to_string(dict_get(entry, `path`))
+    var string ls = va_size_disp(dict_get(entry, `local_size`))
+    var string rs = va_size_disp(dict_get(entry, `remote_size`))
+    var string act = va_diff_mark(dict_get(entry, `action`))
+    var string s = act + `  ` + path + `  本地 ` + ls + `  远端 ` + rs
+    if (str_byte_len(to_string(marker)) > 0) {
+        s = s + `  ` + to_string(marker)
+    }
+    return s
+}
+
+// va_diff_counts：diff 列表 → [upload, download, delete(远+本), conflict, skip]
+function va_diff_counts(dlist) :
+{
+    var int up = 0
+    var int down = 0
+    var int del = 0
+    var int conf = 0
+    var int skip = 0
+    var int i = 0
+    while (i < list_size(dlist)) {
+        var string a = to_string(dict_get(list_get(dlist, i), `action`))
+        if (a == `upload`) {
+            up = up + 1
+        }
+        if (a == `download`) {
+            down = down + 1
+        }
+        if (a == `delete_remote` || a == `delete_local`) {
+            del = del + 1
+        }
+        if (a == `conflict`) {
+            conf = conf + 1
+        }
+        if (a == `skip`) {
+            skip = skip + 1
+        }
+        i = i + 1
+    }
+    var list out = list_new()
+    list_push(out, up)
+    list_push(out, down)
+    list_push(out, del)
+    list_push(out, conf)
+    list_push(out, skip)
+    return out
+}
+
+function va_diff_summary(dlist) :
+{
+    var list c = va_diff_counts(dlist)
+    return `上传 ` + to_string(list_get(c, 0)) + `  下载 ` + to_string(list_get(c, 1)) + `  删除 ` + to_string(list_get(c, 2)) + `  冲突 ` + to_string(list_get(c, 3)) + `  跳过 ` + to_string(list_get(c, 4))
+}
+
+// va_state_disp：agent 会话状态 → 中文标签
+function va_state_disp(st) :
+{
+    var string s = to_string(st)
+    if (s == `absent`) {
+        return `缺席`
+    }
+    if (s == `deploying`) {
+        return `部署中`
+    }
+    if (s == `starting`) {
+        return `启动中`
+    }
+    if (s == `ready`) {
+        return `就绪`
+    }
+    return s
+}
+
+// va_mode_disp：同步方向模式 → 中文标签
+function va_mode_disp(mode) :
+{
+    var int m = to_int(mode)
+    if (m == 1) {
+        return `镜像上传`
+    }
+    if (m == 2) {
+        return `镜像下载`
+    }
+    return `双向`
+}
+
+// va_title：状态行文本（就绪展示 agent/协议版本，否则展示状态标签；GUI 用于 Mirror 页顶部 label）
+function va_title(ast) :
+{
+    var string state = to_string(dict_get(ast, `state`))
+    if (state == `ready`) {
+        var string av = to_string(dict_get(ast, `agent_ver`))
+        var int pv = to_int(dict_get(ast, `proto_ver`))
+        return `agent 就绪 · agent ` + av + ` · 协议 v` + to_string(pv)
+    }
+    return `agent ` + va_state_disp(state)
+}
+
+// va_rpc_lookup：白名单命令名 → cmd_id | -1（docs/03 §6/§10.1）
+function va_rpc_lookup(name) :
+{
+    var string n = to_string(name)
+    if (n == `sys_info`) {
+        return ac.RPC_SYS_INFO
+    }
+    if (n == `disk` || n == `disk_usage`) {
+        return ac.RPC_DISK_USAGE
+    }
+    if (n == `mem` || n == `mem_usage`) {
+        return ac.RPC_MEM_USAGE
+    }
+    if (n == `net` || n == `net_listen`) {
+        return ac.RPC_NET_LISTEN
+    }
+    if (n == `top` || n == `process_top`) {
+        return ac.RPC_PROCESS_TOP
+    }
+    if (n == `file_delete`) {
+        return ac.RPC_FILE_DELETE
+    }
+    return -1
+}
+
+// va_rpc_parse：`cmd 参数...` → dict{cmd_id, argv:list} | nf（未知命令/空行）
+function va_rpc_parse(line) :
+{
+    var string t = str_trim(to_string(line))
+    if (t == ``) {
+        return va_nf()
+    }
+    var list sp = va_split_first_space(t)
+    var string head = to_string(list_get(sp, 0))
+    var string tail = str_trim(to_string(list_get(sp, 1)))
+    var int cid = va_rpc_lookup(head)
+    if (cid < 0) {
+        return va_nf()
+    }
+    var dict out = dict_new()
+    dict_set(out, `cmd_id`, cid)
+    dict_set(out, `argv`, va_split_spaces(tail))
+    return out
+}
+
+// va_caps_legacy() → 1|0：agent 未广播任何功能族 cap（sync/task/rpc）→ 视为老 agent 全支持
+function va_caps_legacy() :
+{
+    if (ac.agent_has_cap(`sync`) == 1) {
+        return 0
+    }
+    if (ac.agent_has_cap(`task`) == 1) {
+        return 0
+    }
+    if (ac.agent_has_cap(`rpc`) == 1) {
+        return 0
+    }
+    return 1
+}
+
+// va_rpc_supported(cmdname) → 1|0：某白名单 RPC 命令是否可用（rpc.<name> cap 或 legacy）
+function va_rpc_supported(cmdname) :
+{
+    if (ac.agent_has_cap(`rpc.` + to_string(cmdname)) == 1) {
+        return 1
+    }
+    return va_caps_legacy()
+}
+
+// va_family_ok(name) → 1|0：功能族可用（agent 广播该 cap，或 legacy 全支持）
+function va_family_ok(name) :
+{
+    if (ac.agent_has_cap(to_string(name)) == 1) {
+        return 1
+    }
+    return va_caps_legacy()
+}
+
+// va_rpc_item / va_rpc_menu：按 caps 过滤的白名单命令菜单（Shell 同款；GUI Command 页自
+//   M7.4 语义走 shfs_run 任意命令，本菜单保留供协议层/回归与未来 RPC 通道复用）
+function va_rpc_item(name, id, label, argmode) :
+{
+    var dict d = dict_new()
+    dict_set(d, `name`, to_string(name))
+    dict_set(d, `id`, to_int(id))
+    dict_set(d, `label`, to_string(label))
+    dict_set(d, `argmode`, to_string(argmode))
+    return d
+}
+
+function va_rpc_menu() :
+{
+    var list out = list_new()
+    if (va_rpc_supported(`sys_info`) == 1) {
+        list_push(out, va_rpc_item(`sys_info`, ac.RPC_SYS_INFO, `系统概览`, `none`))
+    }
+    if (va_rpc_supported(`disk_usage`) == 1) {
+        list_push(out, va_rpc_item(`disk_usage`, ac.RPC_DISK_USAGE, `磁盘占用`, `optional`))
+    }
+    if (va_rpc_supported(`mem_usage`) == 1) {
+        list_push(out, va_rpc_item(`mem_usage`, ac.RPC_MEM_USAGE, `内存`, `none`))
+    }
+    if (va_rpc_supported(`net_listen`) == 1) {
+        list_push(out, va_rpc_item(`net_listen`, ac.RPC_NET_LISTEN, `监听端口`, `none`))
+    }
+    if (va_rpc_supported(`process_top`) == 1) {
+        list_push(out, va_rpc_item(`process_top`, ac.RPC_PROCESS_TOP, `进程 Top`, `none`))
+    }
+    return out
+}
+
+// ==================== 共享数据访问 ====================
+
+function va_diff_list() :
+{
+    var any dl = va_get(`diff_list`, list_new())
+    if (type_of(dl) != `list`) {
+        return list_new()
+    }
+    return dl
+}
+
+// va_cmd_list：Command 页命令列表 list[{name,cmd}]（view_command 惰性从 config 载入并缓存；
+//   持久键，不随视图切换重置）
+function va_cmd_list() :
+{
+    var any cv = va_get(`cmd_list`, list_new())
+    if (type_of(cv) != `list`) {
+        return list_new()
+    }
+    return cv
+}
+
+function va_profile() :
+{
+    return `default`
+}
+
+// va_set_conn_host：main 连接建立后注入当前主机标识（CFG.host）。Mirror 页据此按主机持久化
+//   同步模式与目录映射（config mirror.json）；主机变更时清 mirror_host_loaded 强制重新载入。
+function va_set_conn_host(host) :
+{
+    va_ensure()
+    va_set(`conn_host`, to_string(host))
+    va_set(`mirror_host_loaded`, ``)
+    return 0
+}
+
+function va_conn_host() :
+{
+    return to_string(va_get(`conn_host`, ``))
+}
+
+// va_load_last：上次同步的续传状态条目（docs/03 §5 断点续传；无 → 空表，三方裁决退化为两端比较）
+function va_load_last() :
+{
+    var any st = ac.agent_sync_load_state(va_profile())
+    if (type_of(st) == `notfound`) {
+        return list_new()
+    }
+    var any ents = dict_get(st, `entries`)
+    if (type_of(ents) != `list`) {
+        return list_new()
+    }
+    return ents
+}
+
+// va_append_rpc：把多行文本追加到 Command 响应日志（环形上限 VA_RPC_LOG_CAP）
+function va_append_rpc(text) :
+{
+    var any rlv = va_get(`rpc_log`, list_new())
+    var list rl = list_new()
+    if (type_of(rlv) == `list`) {
+        rl = rlv
+    }
+    var list parts = str_split(to_string(text), `\n`)
+    var int i = 0
+    while (i < list_size(parts)) {
+        list_push(rl, to_string(list_get(parts, i)))
+        i = i + 1
+    }
+    if (list_size(rl) > VA_RPC_LOG_CAP) {
+        var list trimmed = list_new()
+        var int start = list_size(rl) - VA_RPC_LOG_CAP
+        var int j = start
+        while (j < list_size(rl)) {
+            list_push(trimmed, list_get(rl, j))
+            j = j + 1
+        }
+        rl = trimmed
+    }
+    va_set(`rpc_log`, rl)
+    return 0
+}
+
+// va_rpc_log：响应日志当前内容（list[string] 引用）
+function va_rpc_log() :
+{
+    var any rlv = va_get(`rpc_log`, list_new())
+    if (type_of(rlv) != `list`) {
+        return list_new()
+    }
+    return rlv
+}
+
+// va_msg / va_set_msg：页内消息行（Mirror/Command 各自渲染到自身 msg label）
+function va_msg() :
+{
+    return to_string(va_get(`msg`, ``))
+}
+
+function va_set_msg(m) :
+{
+    va_ensure()
+    va_set(`msg`, to_string(m))
+    return 0
+}
+
+// ==================== 部署触发（Shell va_ensure_connect / va_force_connect 等价）====================
+
+// va_ensure_connect：仅当 ABSENT 时惰性发起部署（agent_connect 对非 absent 态幂等 no-op）
+function va_ensure_connect() :
+{
+    var dict ast = ac.agent_state()
+    if (to_string(dict_get(ast, `state`)) == `absent`) {
+        ac.agent_connect()
+    }
+    return 0
+}
+
+// va_force_connect：降级页「一键部署/重试」按钮动作 → 结果消息文本
+function va_force_connect() :
+{
+    ac.agent_connect()
+    var dict ast = ac.agent_state()
+    var string state = to_string(dict_get(ast, `state`))
+    if (state == `absent`) {
+        return `部署未启动：` + to_string(dict_get(ast, `error`))
+    }
+    return `正在连接 agent（` + va_state_disp(state) + `）…`
+}

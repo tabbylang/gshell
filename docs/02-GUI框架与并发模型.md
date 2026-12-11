@@ -17,8 +17,12 @@
    ├─ 菜单 handler（gui.menu → menu 事件）
    ├─ 定时器（gui.after/every）：
    │    bus_tick      30ms   拉快照层上报面 + 脏则刷新当前视图
+   │                         （G5 增：远端任务日志拉取 1s 节流——active remote 任务
+   │                          agent_task_log 增量入 tasks 环形日志、终态收尾一次；
+   │                          NTF 只推状态不推日志，「日志尾随」的数据面在此）
    │    speed_tick     1s    任务/传输速度快照差分（继承 Shell §8 毫秒墙钟快照）
-   │    ping_tick      5s    agent 就绪时 agent_ping_to(2000)（继承 Shell M7.1 行为）
+   │    ping_tick      5s    agent 就绪时 agent_ping_to(2000)（继承 Shell M7.1 行为；
+   │                         G5 实装：RTT 入状态栏 `● 已连接 · Nms`，未就绪/失败不显示）
    │    render_flush ≥33ms   vt 脏区批渲染（[01](01-终端仿真层设计.md) §8）
    └─ post 队列回调 ← emit 任务经 gui.post(fn, arg) 投递（唯一跨线程入口）
 后台（emit 任务，照 Shell 原架构）
@@ -28,9 +32,9 @@
    agent 会话状态机（agent_poll 在 bus_tick 内驱动；STARTING 阶段一次性有界阻塞可接受）
 ```
 
-**忙则顺延**：`mainloop` 等输入才轮到 emit 跑——handler 与定时器必须微秒级（只读写共享状态 + 调 gui），任何阻塞等待（文件、网络、有界 join）留在 emit 任务里。`sftp_poll` 每路传输是「消费已到达块 + 投递请求」，不阻塞——照 Shell M4 设计即合规。
+**忙则顺延**：`mainloop` 等输入才轮到 emit 跑——handler 与定时器必须微秒级（只读写共享状态 + 调 gui），任何阻塞等待（文件、网络、有界 join）留在 emit 任务里。`sftp_poll` 每路传输是「消费已到达块 + 投递请求」，不阻塞——照 Shell M4 设计即合规。**记录在案的主线程有界阻塞例外**（均为快照同步 op 直调，docs/02 §3 下行既定）：sftp/shfs 同步 op（≤15s，G3）、shfs_run 命令执行（≤20s，G5 Command 页）、agent 请求族（diff 预览/应用/TASK_START，≤15–30s，G5）、ping_tick（≤2s，继承 Shell M7.1）——一律带 bus_connecting 守卫（连接建立期拒绝，G2 单读者教训）。
 
-**G0 实测注记**：`update(timeout_ms)` 的语义是「最多等 `timeout_ms` 等**第一个**事件」——启动时窗口获得焦点会把焦点自动交给 Tab 顺序第一个可获得焦点控件并派发 focus 事件，一次 `update` 可能因此提前返回；凡「等某事件发生再断言」的代码一律写有界轮询循环，别指望单次长超时。
+**G0 实测注记**：`update(timeout_ms)` 的语义是「最多等 `timeout_ms` 等**第一个**事件」——启动时窗口获得焦点会把焦点自动交给 Tab 顺序第一个可获得焦点控件并派发 focus 事件，一次 `update` 可能因此提前返回；凡「等某事件发生再断言」的代码一律写有界轮询循环，别指望单次长超时。**G5 补充实测**：主循环忙时（bus_tick 30ms/render 40ms 常驻）`update(500)` 几乎每拍即返——「guard × update(timeout)」的等待循环墙钟远短于名义值（40×500ms 名义 20s、实际 ~1.2s，5s 周期的 ping_tick 根本轮不到触发）；E2E 等待一律用 `timestamp_ms()` 墙钟 deadline 限界。
 
 ## 3. `gui_bus` 模块
 

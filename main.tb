@@ -33,6 +33,11 @@ use view_shell
 use view_files
 use view_tasks
 use view_ports
+use view_mirror
+use view_command
+use agent_ui
+use agent_client
+use agent_proto
 use tasks
 use fwd
 use shfs
@@ -134,8 +139,10 @@ function build_main_page() :
             view_tasks.tk_build(p)
         } else if (i == 3) {
             view_ports.vp_build(p)
+        } else if (i == 4) {
+            view_mirror.vm_build(p)
         } else {
-            gui.pack(gui.label(p, to_string(list_get(titles, i)) + ` — 占位（G5）`), pady: 16)
+            view_command.vc_build(p)
         }
         i = i + 1
     }
@@ -209,6 +216,23 @@ function on_connect_done(res) :
     var string label = to_string(dict_get(LAST_CFG, `user`)) + `@` + to_string(dict_get(LAST_CFG, `host`))
     view_shell.vs_session_start(label)
     view_files.vf_session_start()
+    // agent 生命周期挂接（G5，Shell main_enter_session 同款语义）：
+    // ① Mirror 按主机持久化注入（config mirror.json 的键）② config 心跳/部署源覆盖
+    // ③ 连接建立即触发部署/连接（agent_connect 幂等：state≠absent 直接返回；agent_poll
+    //    在 bus_tick 非阻塞推进至 ready——状态栏 RTT 与 Mirror/Command 页无需手动点亮）
+    view_mirror.vm_set_conn_host(to_string(dict_get(LAST_CFG, `host`)))
+    view_mirror.vm_session_start()
+    var any hbs = dict_get(LAST_CFG, `agent_heartbeat_sec`)
+    if (type_of(hbs) != `notfound`) {
+        agent_client.agent_set_heartbeat(to_int(hbs))
+    }
+    var any asrc = dict_get(LAST_CFG, `agent_source`)
+    if (type_of(asrc) != `notfound` and to_string(asrc) != ``) {
+        agent_client.agent_set_source(asrc)
+    }
+    if (gui_bus.bus_connecting() == 0) {
+        agent_client.agent_connect()
+    }
     gui.set_title(W, `gshell — ` + label)
     main_apply_forwards()
     show_page(1)
@@ -221,6 +245,11 @@ function on_session_end(reason) :
     // 会话结束（断开/远端 shell 退出）→ 回登录页（列表保留）——docs/02 §4
     // Files 页收尾先于连接关闭：取消在途传输 + 关 SFTP 子系统（协议消息需连接存活）。
     view_files.vf_session_end()
+    // agent 会话作废（Shell dispatch_event disconnect 分支同款）：置 ABSENT、清请求表；
+    // bus 的 RTT/远端日志拉取状态一并复位。
+    agent_client.agent_on_disconnect()
+    gui_bus.bus_session_reset()
+    view_mirror.vm_session_end()
     // 转发全关（Shell main_cleanup 语义）：-R cancel-tcpip-forward 需连接存活，故先于 conn_close；
     // 本地监听 socket 一并释放（否则重连后旧规则占着端口、桥已死）。
     fwd.fwd_shutdown()
@@ -303,7 +332,7 @@ function build_menus() :
         i = i + 1
     }
     var int mt = gui.menu(W, `工具(T)`)
-    gui.menu_item(mt, `部署 agent（G5）`, command: `mn_stub`)
+    gui.menu_item(mt, `部署 agent`, command: `mn_deploy_agent`)
     gui.menu_item(mt, `打开配置目录（G6）`, command: `mn_stub`)
     gui.menu_item(mt, `立即自检（G7）`, command: `mn_stub`)
     var int mh = gui.menu(W, `帮助(H)`)
@@ -323,6 +352,23 @@ function on_menu_event(ev) :
 function mn_stub(ev) :
 {
     print(`gshell: 该项在 G5/G6/G7 落地`)
+    return 1
+}
+
+// 菜单「部署 agent」（G5）：agent_connect 幂等触发（ABSENT 才启动部署）→ 跳 Mirror 页看进度
+function mn_deploy_agent(ev) :
+{
+    if (conn.conn_is_connected() != 1) {
+        gui_bus.bus_set_hint(`未连接——先建立 SSH 连接再部署 agent`)
+        return 1
+    }
+    if (gui_bus.bus_connecting() == 1) {
+        gui_bus.bus_set_hint(`连接建立中，请稍候`)
+        return 1
+    }
+    agent_ui.va_ensure_connect()
+    main_jump(5)
+    gui_bus.bus_set_hint(`agent 部署中——Mirror 页显示状态（部署/启动/就绪）`)
     return 1
 }
 
@@ -481,6 +527,8 @@ function run_selfcheck() :
     ck(`view_files 真构建（列表/队列在册）`, view_files.vf_h_list() != 0 and view_files.vf_h_queue() != 0)
     ck(`view_tasks 真构建（任务列表在册）`, view_tasks.tk_h_list() != 0)
     ck(`view_ports 真构建（规则列表在册）`, view_ports.vp_h_list() != 0)
+    ck(`view_mirror 真构建（目录输入/部署按钮在册）`, view_mirror.vm_h_ldir() != 0 and view_mirror.vm_h_deploy() != 0)
+    ck(`view_command 真构建（命令列表/响应区在册）`, view_command.vc_h_list() != 0 and view_command.vc_h_resp() != 0)
     var stream png = gui.snapshot(W)
     ck(`snapshot 出 PNG`, stream_size(png) > 100 and stream_get(png, 1) == 80 and stream_get(png, 2) == 78 and stream_get(png, 3) == 71)
     file_write_stream(`spikes/out/gshell_g0.png`, png)
@@ -1515,6 +1563,761 @@ function run_e2e_g4() :
     gui.quit()
 }
 
+// ==================== G5 验收：离线自检（agent mock）+ 真机 E2E ====================
+// g5check：无 sshd/无显示器（offscreen）——agent_client AGENT_MOCK seam（快照自带，镜像
+//   fwd_mock）驱动全 GUI 流程：Mirror 降级页（缺席提示/未连接守卫）→ mock 部署推进
+//   （deploying→starting→注入 HELLO→ready）→ 面板切换 → Tasks 新建远端命令（TASK_START
+//   响应注入→pid 回填→active）→ 远端日志拉取（bus_agent_log_tick→tasks 环形日志→页内尾随）
+//   → 终止（stop_flag→agent_poll TASK_STOP 消费）→ NTF 终态回写（done）→ Mirror diff
+//   （SYNC_MANIFEST 注入 + 本地 fixture→行渲染/摘要）→ 冲突选边（取本地/取远端）→ 应用
+//   （mock 字节面 nf→failed 计数；delete_local 真删）→ 删除确认态 → 按主机持久化
+//   （mirror.json 临时路径）→ Command 页（种子/添加/双击填入/离线执行优雅失败/删除/Esc）
+//   → ping_tick 离线 -1。真机部署/握手/字节面 = e2eg5（live）。
+// e2eg5：真机本地 sshd（127.0.0.1:2222，红线）——连接即自动部署 → HELLO 握手/caps →
+//   PING RTT 入状态栏 → 远端任务全链路（新建→日志尾随→NTF 终态；终止 TASK_STOP 杀远端进程）
+//   → Mirror 双向同步两端 sha256 对拍（含 sub/ 目录、冲突选边、镜像上传删远端 confirm）
+//   → Command 执行（shfs_run 真机回显）/添加/删除 → agent_shutdown 降级页 → 一键重部署 →
+//   shell 页并存（后台任务跑 + 切页打字互不干扰）。golden 落 testcase/g5_golden/。
+
+var int G5_FID = 500                 // mock 注入信封帧号（避免分桶冲突）
+var int G5_NEXT_MID = 1              // 期望响应 msg_id 游标（agent_request 从 1 递增）
+
+function g5_join_lines(lines) :
+{
+    var string s = ``
+    var int i = 0
+    while (i < list_size(lines)) {
+        s = s + to_string(list_get(lines, i))
+        i = i + 1
+    }
+    return s
+}
+
+// 注入一个 agent→client 帧（TLV → 信封 → mock RX）
+function g5_inject_frame(mt, mid, fields) :
+{
+    G5_FID = G5_FID + 1
+    var stream fr = agent_proto.proto_build_frame(mt, mid, fields)
+    var list env = agent_proto.proto_encode_envelope(G5_FID, fr)
+    agent_client.agent_mock_inject(g5_join_lines(env))
+    return 0
+}
+
+// 注入覆盖 mid 窗口 [NEXT, NEXT+3] 的响应（mock 下 agent_request 单趟泵 RX，响应须先注入；
+//   窗口容忍 bus_ping_tick 的 mid 消耗——5s 一拍，批间隔远小于它，窗口 4 安全。
+//   多余 mid 帧被 agent_resolve_reply 忽略（REPLY_WAIT 无条目），无副作用）
+function g5_reply(mt, fields) :
+{
+    var int k = 0
+    while (k < 4) {
+        g5_inject_frame(mt, G5_NEXT_MID + k, fields)
+        k = k + 1
+    }
+    G5_NEXT_MID = G5_NEXT_MID + 1
+    return 0
+}
+
+// 注入 agent 侧 HELLO（proto_ver=1, agent_ver=9.9.9-g5test, caps=[base64,sync,task,rpc]——
+//   agent.sh 真实广播形态：base64 硬依赖 + 三功能族）
+function g5_inject_hello() :
+{
+    var list caps = list_new()
+    list_push(caps, agent_proto.proto_field_str(agent_proto.TAG_NAME, `base64`))
+    list_push(caps, agent_proto.proto_field_str(agent_proto.TAG_NAME, `sync`))
+    list_push(caps, agent_proto.proto_field_str(agent_proto.TAG_NAME, `task`))
+    list_push(caps, agent_proto.proto_field_str(agent_proto.TAG_NAME, `rpc`))
+    var list hf = list_new()
+    list_push(hf, agent_proto.proto_field_u8(agent_proto.TAG_PROTO_VER, 1))
+    list_push(hf, agent_proto.proto_field_str(agent_proto.TAG_AGENT_VER, `9.9.9-g5test`))
+    list_push(hf, agent_proto.proto_field_list(agent_proto.TAG_CAPS, caps))
+    g5_inject_frame(agent_proto.MSG_HELLO, 0, hf)
+    return 0
+}
+
+// SYNC_MANIFEST 响应条目（子 TLV：name/size/mtime/is_dir——agent_decode_entries 同构）
+function g5_manifest_entry(nm, sz, isdir) :
+{
+    var list sub = list_new()
+    list_push(sub, agent_proto.proto_field_str(agent_proto.TAG_NAME, nm))
+    list_push(sub, agent_proto.proto_field_u64(agent_proto.TAG_SIZE, sz))
+    list_push(sub, agent_proto.proto_field_u64(agent_proto.TAG_MTIME, 1700000000))
+    list_push(sub, agent_proto.proto_field_u8(agent_proto.TAG_IS_DIR, isdir))
+    return agent_proto.proto_field_list(agent_proto.TAG_ENTRY, sub)
+}
+
+function g5_settle(int ms) :
+{
+    var int t = 0
+    while (t < ms) {
+        gui.update(50)
+        t = t + 50
+    }
+    return 1
+}
+
+function g5_find_row(int lb, string needle) :
+{
+    var int n = to_int(gui.listbox_count(lb))
+    var int i = 0
+    while (i < n) {
+        if (str_find(to_string(gui.listbox_get(lb, i)), needle) >= 0) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// 本地 fixture 写文件（g5check/e2eg5 共用）
+function g5_put(path, content) :
+{
+    return file_write(path, content)
+}
+
+function g5_local_sha(lpath) :
+{
+    if (file_exists(lpath) != 1) {
+        return ``
+    }
+    return sha256_bytes(file_read_stream(lpath))
+}
+
+function run_g5check() :
+{
+    print(`== G5 离线自检（g5check：agent mock，Mirror/Command/Tasks 远端任务全 GUI 流程）==`)
+    // 离线环境：临时持久化路径（不碰真 ~/.myssh）
+    if (file_exists(`testcase/g5_mirror.json`) == 1) {
+        file_delete(`testcase/g5_mirror.json`)
+    }
+    if (file_exists(`testcase/g5_cmds.json`) == 1) {
+        file_delete(`testcase/g5_cmds.json`)
+    }
+    config.config_set_mirror_path(`testcase/g5_mirror.json`)
+    config.config_set_commands_path(`testcase/g5_cmds.json`)
+    // —— A. Mirror 降级页（agent 缺席，未连接）——
+    main_jump(5)
+    g5_settle(400)
+    ck(`Mirror：缺席 → 降级面板`, view_mirror.vm_panel_get() == `down`)
+    ck(`Mirror：状态行 = agent 缺席`, str_find(to_string(gui.text(view_mirror.vm_h_ast())), `缺席`) >= 0)
+    ck(`Mirror：一键部署/重试按钮在册`, view_mirror.vm_h_deploy() != 0 and view_mirror.vm_h_retry() != 0)
+    gui.act(view_mirror.vm_h_deploy(), `click`)
+    g5_settle(150)
+    ck(`Mirror：未连接点部署 → 守卫拒绝`, str_find(view_mirror.vm_msg_get(), `未连接`) >= 0)
+    // —— B. mock 部署推进：deploying → starting → HELLO → ready → 功能面板 ——
+    view_mirror.vm_test_set_net(1)
+    agent_client.agent_mock_enable()      // AGENT_MOCK seam（快照自带）：channel/sftp/transport 全旁路
+    gui.act(view_mirror.vm_h_deploy(), `click`)
+    g5_settle(150)
+    ck(`Mirror：一键部署（mock）→ deploying`, to_string(dict_get(agent_client.agent_state(), `state`)) == `deploying`)
+    ck(`Mirror：降级面板显示部署中文案`, str_find(to_string(gui.text(view_mirror.vm_h_ast())), `部署中`) >= 0)
+    agent_client.agent_mock_deploy_done()
+    agent_client.agent_poll()
+    ck(`Mirror：部署完成 → starting`, to_string(dict_get(agent_client.agent_state(), `state`)) == `starting`)
+    g5_inject_hello()
+    agent_client.agent_poll()
+    var dict ast5 = agent_client.agent_state()
+    ck(`Mirror：HELLO 握手 → ready`, to_string(dict_get(ast5, `state`)) == `ready` and to_int(dict_get(ast5, `ready`)) == 1)
+    ck(`Mirror：agent 版本入状态`, to_string(dict_get(ast5, `agent_ver`)) == `9.9.9-g5test`)
+    ck(`Mirror：caps = 4（base64+三族）`, to_int(dict_get(ast5, `caps_count`)) == 4)
+    g5_settle(300)
+    ck(`Mirror：ready → 功能面板切换`, view_mirror.vm_panel_get() == `func`)
+    ck(`Mirror：状态行显示版本`, str_find(to_string(gui.text(view_mirror.vm_h_ast())), `9.9.9-g5test`) >= 0)
+    // —— C. Tasks 远端任务全链路（mock 信封）——
+    main_jump(3)
+    g5_settle(300)
+    var any nnode5 = gui.tree(view_tasks.tk_h_newcmd(), 0)
+    ck(`Tasks：agent ready → 新建远端命令启用（G4 禁用态点亮）`, to_bool(dict_get(nnode5, `enabled`)) == true)
+    // TASK_START：注入 pid 响应 → GUI 新建 → pid 回填 + active
+    var list f_pid = list_new()
+    list_push(f_pid, agent_proto.proto_field_u32(agent_proto.TAG_PID, 424242))
+    g5_reply(agent_proto.MSG_TASK_START, f_pid)
+    gui.act(view_tasks.tk_h_newcmd(), `click`)
+    g5_settle(120)
+    gui.act(view_tasks.tk_h_newcmd_entry(), `set_text`, `sleep 30`)
+    g5_settle(80)
+    gui.act(view_tasks.tk_h_newcmd_run(), `click`)
+    g5_settle(250)
+    var int rtid = -1
+    for each (tk in tasks.tasks_snapshot()) {
+        if (to_string(dict_get(tk, `type`)) == `remote` and to_string(dict_get(tk, `title`)) == `sleep 30`) {
+            rtid = to_int(dict_get(tk, `id`))
+        }
+    }
+    ck(`Tasks：新建远端命令 → 任务注册`, rtid >= 0)
+    var any rtk = tasks.tasks_get(rtid)
+    ck(`Tasks：TASK_START 响应 pid 回填 + active`, type_of(rtk) != `notfound` and to_int(dict_get(rtk, `pid`)) == 424242 and to_string(dict_get(rtk, `state`)) == `active`)
+    ck(`Tasks：行渲染（#id 远端 活动 sleep 30）`, g5_find_row(view_tasks.tk_h_list(), `sleep 30`) >= 0)
+    // TASK_LOG：bus 日志拉取（1s 节流首拍即过）→ tasks 环形日志 → 页内尾随
+    var list f_log = list_new()
+    list_push(f_log, agent_proto.proto_field_str(agent_proto.TAG_LINES, base64_encode(`G5LOGLINE first\nG5LOGLINE second`)))
+    g5_reply(agent_proto.MSG_TASK_LOG, f_log)
+    var any rtk2 = tasks.tasks_get(rtid)
+    gui_bus.bus_agent_log_tick()
+    var list rtail = tasks.tasks_log_tail(rtid, 200)
+    var int logok = 0
+    for each (ln in rtail) {
+        if (str_find(to_string(ln), `G5LOGLINE`) >= 0) {
+            logok = 1
+        }
+    }
+    ck(`Tasks：agent_task_log 增量 → 环形日志（G5LOGLINE）`, logok == 1)
+    gui.act(view_tasks.tk_h_list(), `select`, g5_find_row(view_tasks.tk_h_list(), `sleep 30`))
+    g5_settle(200)
+    ck(`Tasks：日志 pane 尾随渲染`, str_find(to_string(gui.text(view_tasks.tk_h_log())), `G5LOGLINE second`) >= 0)
+    // 终止：kill → confirm → stop_flag → agent_poll 扫描发 TASK_STOP → 标志清除
+    gui.act(view_tasks.tk_h_kill(), `click`)
+    g5_settle(120)
+    ck(`Tasks：终止进页内确认态`, to_bool(gui.get(view_tasks.tk_h_yes(), `visible`)))
+    gui.act(view_tasks.tk_h_yes(), `click`)
+    g5_settle(150)
+    var any rtk3 = tasks.tasks_get(rtid)
+    ck(`Tasks：确认 → remote stop_flag=1`, to_int(dict_get(rtk3, `stop_flag`)) == 1)
+    agent_client.agent_mock_take_sent()
+    agent_client.agent_poll()
+    var stream sent5 = agent_client.agent_mock_take_sent()
+    ck(`Tasks：agent_poll 消费 stop_flag → TASK_STOP 发出`, stream_size(sent5) > 0)
+    var any rtk4 = tasks.tasks_get(rtid)
+    ck(`Tasks：stop_flag 已清（快照扫描语义）`, to_int(dict_get(rtk4, `stop_flag`)) == 0)
+    // NTF 终态回写：TASK_STATUS{pid, exit=0} → tasks done → 行「完成」
+    //（字段宽度按 agent.sh 实况：PID/EXIT_CODE 均 u32——sub_add_u32）
+    var list sub_ntf = list_new()
+    list_push(sub_ntf, agent_proto.proto_field_u32(agent_proto.TAG_PID, 424242))
+    list_push(sub_ntf, agent_proto.proto_field_u32(agent_proto.TAG_EXIT_CODE, 0))
+    var list f_ntf = list_new()
+    list_push(f_ntf, agent_proto.proto_field_list(agent_proto.TAG_ENTRY, sub_ntf))
+    g5_inject_frame(agent_proto.MSG_TASK_STATUS, 0, f_ntf)
+    agent_client.agent_poll()
+    var any rtk5 = tasks.tasks_get(rtid)
+    ck(`Tasks：NTF 终态回写 → done`, to_string(dict_get(rtk5, `state`)) == `done`)
+    g5_settle(250)
+    ck(`Tasks：行渲染终态（完成）`, str_find(to_string(gui.listbox_get(view_tasks.tk_h_list(), g5_find_row(view_tasks.tk_h_list(), `sleep 30`))), `完成`) >= 0)
+    // —— D. Mirror diff / 选边 / 应用（mock 字节面 nf → failed 计数；delete_local 真删）——
+    dir_create(`testcase/g5_local`)
+    dir_create(`testcase/g5_local/sub`)
+    g5_put(`testcase/g5_local/keep.txt`, `SAME-CONTENT-12345`)
+    g5_put(`testcase/g5_local/conf.txt`, `LOCAL-VERSION`)
+    g5_put(`testcase/g5_local/lonly.txt`, `LOCAL-ONLY-FILE`)
+    g5_put(`testcase/g5_local/sub/nested.txt`, `NESTED-1`)
+    main_jump(5)
+    g5_settle(300)
+    gui.act(view_mirror.vm_h_ldir(), `set_text`, `testcase/g5_local`)
+    gui.act(view_mirror.vm_h_rdir(), `set_text`, `remotedir`)
+    // 远端清单：keep.txt 同 size（skip）· conf.txt 异 size（conflict）· rnew.txt（download）· sub/ 目录（skip）
+    var list f_man = list_new()
+    list_push(f_man, g5_manifest_entry(`keep.txt`, 18, 0))
+    list_push(f_man, g5_manifest_entry(`conf.txt`, 999, 0))
+    list_push(f_man, g5_manifest_entry(`rnew.txt`, 42, 0))
+    list_push(f_man, g5_manifest_entry(`sub`, 0, 1))
+    g5_reply(agent_proto.MSG_SYNC_MANIFEST, f_man)
+    gui.act(view_mirror.vm_h_diff(), `click`)
+    g5_settle(300)
+    var int DL = view_mirror.vm_h_list()
+    ck(`Mirror：diff 行数 = 键并集（5 本地 + 4 远端 → 6 键）`, gui.listbox_count(DL) == 6)
+    ck(`Mirror：本地独有 → ↑上传（lonly.txt）`, g5_find_row(DL, `↑上传`) >= 0 and g5_find_row(DL, `lonly.txt`) >= 0)
+    ck(`Mirror：远端独有 → ↓下载（rnew.txt）`, g5_find_row(DL, `rnew.txt`) >= 0 and str_find(to_string(gui.listbox_get(DL, g5_find_row(DL, `rnew.txt`))), `↓下载`) >= 0)
+    ck(`Mirror：同 size → ·跳过（keep.txt）`, str_find(to_string(gui.listbox_get(DL, g5_find_row(DL, `keep.txt`))), `·跳过`) >= 0)
+    ck(`Mirror：两端异 size → !冲突（conf.txt 待选边）`, str_find(to_string(gui.listbox_get(DL, g5_find_row(DL, `conf.txt`))), `!冲突（待选边）`) >= 0)
+    ck(`Mirror：摘要计数`, str_find(to_string(gui.text(view_mirror.vm_h_sum())), `上传 2`) >= 0 and str_find(to_string(gui.text(view_mirror.vm_h_sum())), `冲突 1`) >= 0 and str_find(to_string(gui.text(view_mirror.vm_h_sum())), `已选边 0/1`) >= 0)
+    // 冲突选边：选中 conf.txt 行 → [取本地] → 行标注 + 摘要
+    gui.act(DL, `select`, g5_find_row(DL, `conf.txt`))
+    g5_settle(100)
+    gui.act(view_mirror.vm_h_pick_l(), `click`)
+    g5_settle(150)
+    ck(`Mirror：选边 → 行标注「!冲突→取本地」`, str_find(to_string(gui.listbox_get(DL, g5_find_row(DL, `conf.txt`))), `!冲突→取本地`) >= 0)
+    ck(`Mirror：摘要选边进度 1/1`, str_find(to_string(gui.text(view_mirror.vm_h_sum())), `已选边 1/1`) >= 0)
+    ck(`Mirror：选边入 CHOICES`, view_mirror.vm_choice_get(`conf.txt`) == `local`)
+    // 应用（无删除项——upload/download 字节面 mock nf → failed 计数；直接应用不进 confirm）
+    gui.act(view_mirror.vm_h_apply(), `click`)
+    g5_settle(300)
+    ck(`Mirror：应用（mock 字节面 nf）→ 计数消息`, str_find(view_mirror.vm_msg_get(), `同步完成`) >= 0 and str_find(view_mirror.vm_msg_get(), `失败 4`) >= 0)
+    gui.act(view_mirror.vm_h_apply(), `click`)
+    g5_settle(100)
+    ck(`Mirror：应用后 diff_ready 复位（再应用被拒）`, str_find(view_mirror.vm_msg_get(), `差异预览`) >= 0)
+    // 镜像下载模式：本地独有 → delete_local → confirm 态 → 确认 → 真删
+    gui.act(view_mirror.vm_h_radio(2), `toggle`)
+    g5_settle(150)
+    ck(`Mirror：模式 radio → 镜像下载`, str_find(view_mirror.vm_msg_get(), `镜像下载`) >= 0)
+    g5_reply(agent_proto.MSG_SYNC_MANIFEST, f_man)
+    gui.act(view_mirror.vm_h_diff(), `click`)
+    g5_settle(250)
+    var int dlrow = g5_find_row(DL, `lonly.txt`)
+    ck(`Mirror：镜像下载 → 本地独有 = -删本地`, str_find(to_string(gui.listbox_get(DL, dlrow)), `-删本地`) >= 0)
+    gui.act(view_mirror.vm_h_apply(), `click`)
+    g5_settle(200)
+    ck(`Mirror：有删除项 → 页内 confirm 态`, view_mirror.vm_state_get() == `confirm` and str_find(to_string(gui.text(view_mirror.vm_h_confirm_lbl())), `删除`) >= 0)
+    gui.act(view_mirror.vm_h_yes(), `click`)
+    g5_settle(250)
+    ck(`Mirror：确认 → delete_local 真删本地文件`, file_exists(`testcase/g5_local/lonly.txt`) != 1)
+    ck(`Mirror：应用计数（删除生效）`, str_find(view_mirror.vm_msg_get(), `同步完成`) >= 0)
+    // 镜像上传模式：远端独有 → delete_remote → confirm → SYNC_APPLY 响应 OK → applied
+    g5_put(`testcase/g5_local/lonly.txt`, `LOCAL-ONLY-FILE`)
+    gui.act(view_mirror.vm_h_radio(1), `toggle`)
+    g5_settle(150)
+    g5_reply(agent_proto.MSG_SYNC_MANIFEST, f_man)
+    gui.act(view_mirror.vm_h_diff(), `click`)
+    g5_settle(250)
+    ck(`Mirror：镜像上传 → 远端独有 = -删远端`, str_find(to_string(gui.listbox_get(DL, g5_find_row(DL, `rnew.txt`))), `-删远端`) >= 0)
+    var list f_ok = list_new()
+    list_push(f_ok, agent_proto.proto_field_u8(agent_proto.TAG_OK, 1))
+    g5_reply(agent_proto.MSG_SYNC_APPLY, f_ok)
+    gui.act(view_mirror.vm_h_apply(), `click`)
+    g5_settle(150)
+    gui.act(view_mirror.vm_h_yes(), `click`)
+    g5_settle(250)
+    ck(`Mirror：delete_remote → SYNC_APPLY ok → applied 计数`, str_find(view_mirror.vm_msg_get(), `应用 1`) >= 0)
+    // 按主机持久化：目录/模式 → mirror.json（临时路径）→ 读回一致
+    view_mirror.vm_set_conn_host(`g5host`)
+    view_mirror.vm_on_dir_edit(null)
+    var dict mg = config.config_mirror_get(`g5host`)
+    ck(`Mirror：按主机持久化（mirror.json 写读一致）`, to_int(dict_get(mg, `found`)) == 1 and to_string(dict_get(mg, `local_dir`)) == `testcase/g5_local` and to_int(dict_get(mg, `sync_mode`)) == 1)
+    // —— E. Command 页（离线：种子/添加/双击填入/执行优雅失败/删除/Esc）——
+    main_jump(6)
+    g5_settle(400)
+    view_command.vc_test_reload()
+    g5_settle(200)
+    var int CL = view_command.vc_h_list()
+    ck(`Command：种子命令载入（config 预设 5 条）`, gui.listbox_count(CL) == 5)
+    ck(`Command：计数标签`, str_find(to_string(gui.text(view_command.vc_h_cnt())), `5 条`) >= 0)
+    ck(`Command：种子含「系统概览」`, g5_find_row(CL, `系统概览`) >= 0)
+    // 添加：input 态 → 保存 → 5 条 + 落盘 + 派生名
+    gui.act(view_command.vc_h_add(), `click`)
+    g5_settle(120)
+    ck(`Command：添加进 input 态`, view_command.vc_state_get() == `add`)
+    gui.act(view_command.vc_h_add_entry(), `set_text`, `echo G5ADD$((1+1)) tail`)
+    g5_settle(80)
+    gui.act(view_command.vc_h_add_ok(), `click`)
+    g5_settle(200)
+    ck(`Command：保存 → 6 条`, gui.listbox_count(CL) == 6)
+    ck(`Command：展示名派生（首 token）`, g5_find_row(CL, `echo  echo G5ADD`) >= 0)
+    ck(`Command：落盘 commands.json`, file_exists(`testcase/g5_cmds.json`) == 1 and str_find(file_read(`testcase/g5_cmds.json`), `G5ADD`) >= 0)
+    // 双击 = 填入输入区（可补参数——Shell ⏎/x 语义）
+    gui.act(CL, `doubleclick`, 0)
+    g5_settle(150)
+    ck(`Command：双击填入输入区`, str_find(to_string(gui.text(view_command.vc_h_cmd())), `uname -a`) >= 0)
+    // 执行（离线未连接）：shfs_run 优雅失败 → 响应区回显（不崩、不挂）
+    gui.act(view_command.vc_h_run(), `click`)
+    g5_settle(400)
+    ck(`Command：离线执行 → 响应区[未连接]守卫回显`, str_find(view_command.vc_resp_text(), `[未连接]`) >= 0)
+    ck(`Command：响应头行 = 命令回显`, str_find(view_command.vc_resp_text(), `> uname -a`) >= 0)
+    ck(`Command：msg = 未连接`, str_find(to_string(gui.text(view_command.vc_h_msg())), `未连接`) >= 0)
+    // 删除：confirm 态 → 确认 → 4 条
+    gui.act(CL, `select`, 5)
+    g5_settle(100)
+    gui.act(view_command.vc_h_del(), `click`)
+    g5_settle(120)
+    ck(`Command：删除进 confirm 态`, view_command.vc_state_get() == `confirm` and str_find(to_string(gui.text(view_command.vc_h_del_lbl())), `echo`) >= 0)
+    gui.act(view_command.vc_h_del_yes(), `click`)
+    g5_settle(200)
+    ck(`Command：确认删除 → 5 条`, gui.listbox_count(CL) == 5)
+    // Esc 退出 input 态（on_reserve_key）
+    gui.act(view_command.vc_h_add(), `click`)
+    g5_settle(100)
+    view_command.vc_on_reserve_key(`Escape`, 0)
+    g5_settle(100)
+    ck(`Command：Esc 退出 input 态`, view_command.vc_state_get() == `browse`)
+    // —— F. 状态栏 RTT（离线：ping -1 不显示）——
+    gui_bus.bus_ping_tick(null)
+    ck(`bus：离线 ping_tick → RTT = -1`, gui_bus.bus_ping_ms() == -1)
+    ck(`bus：未连接状态栏无 RTT 段`, str_find(gui_bus.bus_status_text(), `ms`) < 0)
+    // 收尾：mock 关闭 + fixture 清理 + 截图
+    agent_client.agent_mock_disable()
+    file_delete(`testcase/g5_local/keep.txt`)
+    file_delete(`testcase/g5_local/conf.txt`)
+    file_delete(`testcase/g5_local/lonly.txt`)
+    file_delete(`testcase/g5_local/sub/nested.txt`)
+    main_jump(5)
+    g5_settle(300)
+    file_write_stream(`spikes/out/g5_mirror.png`, gui.snapshot(W))
+    main_jump(6)
+    g5_settle(300)
+    file_write_stream(`spikes/out/g5_command.png`, gui.snapshot(W))
+    print(``)
+    print(`G5 离线自检小结: PASS=` + to_string(PASS) + ` FAIL=` + to_string(FAIL))
+    gui.quit()
+}
+
+// 等 agent 会话到 ready（墙钟期限有界轮询——update(timeout) 遇任何事件即返回（G0 注记），
+// guard 计数在忙事件流下墙钟远短于名义值，一律按 timestamp_ms 计期限）
+function g5_wait_agent(int seconds) :
+{
+    var int t0 = timestamp_ms()
+    while (timestamp_ms() - t0 < seconds * 1000) {
+        if (agent_client.agent_is_ready() == 1) {
+            return 1
+        }
+        gui.update(300)
+    }
+    return agent_client.agent_is_ready() == 1
+}
+
+// 等全部传输任务（download/upload）到终态（Mirror 应用后的字节面收尾）
+function g5_wait_xfer_idle(int timeout_s) :
+{
+    var int t0 = timestamp_ms()
+    while (timestamp_ms() - t0 < timeout_s * 1000) {
+        gui.update(300)
+        var int act = 0
+        for each (tk in tasks.tasks_snapshot()) {
+            var string ty = to_string(dict_get(tk, `type`))
+            var string st = to_string(dict_get(tk, `state`))
+            if ((ty == `download` or ty == `upload`) and (st == `active` or st == `queued`)) {
+                act = act + 1
+            }
+        }
+        if (act == 0) {
+            return 1
+        }
+    }
+    return 0
+}
+
+// 等某远端任务到终态（NTF 回写）；返回终态字符串（超时 → `timeout`）
+function g5_wait_remote_done(int tid, int timeout_s) :
+{
+    var int t0 = timestamp_ms()
+    while (timestamp_ms() - t0 < timeout_s * 1000) {
+        gui.update(300)
+        var any tkv = tasks.tasks_get(tid)
+        if (type_of(tkv) == `dict`) {
+            var string st = to_string(dict_get(tkv, `state`))
+            if (st == `done` or st == `error` or st == `cancelled`) {
+                return st
+            }
+        }
+    }
+    return `timeout`
+}
+
+// 等状态栏 RTT 出现（ping_tick 5s 周期自然触发；墙钟期限）
+function g5_wait_rtt(int seconds) :
+{
+    var int t0 = timestamp_ms()
+    while (timestamp_ms() - t0 < seconds * 1000) {
+        if (gui_bus.bus_ping_ms() >= 0) {
+            return 1
+        }
+        gui.update(300)
+    }
+    return gui_bus.bus_ping_ms() >= 0
+}
+
+// 本地目录递归清空（e2e fixture 幂等重建用；file_* 内置无递归删，逐层收）
+function g5_rm_rf_local(dirpath) :
+{
+    var string listing = dir_list(dirpath)
+    if (str_byte_len(listing) > 0) {
+        for each (nm0 in str_split(listing, `,`)) {
+            var string nm = to_string(nm0)
+            if (str_byte_len(nm) > 0) {
+                var string full = dirpath + `/` + nm
+                if (dir_exists(full) == 1) {
+                    g5_rm_rf_local(full)
+                } else {
+                    file_delete(full)
+                }
+            }
+        }
+    }
+    return 0
+}
+
+function run_e2e_g5() :
+{
+    var string host = `127.0.0.1`
+    var int port = 2222
+    var string user = `gautotest`
+    var string pass = ``
+    if (list_size(ARGS) > 1) {
+        host = to_string(list_get(ARGS, 1))
+    }
+    if (list_size(ARGS) > 2) {
+        port = to_int(list_get(ARGS, 2))
+    }
+    if (list_size(ARGS) > 3) {
+        user = to_string(list_get(ARGS, 3))
+    }
+    if (list_size(ARGS) > 4) {
+        pass = to_string(list_get(ARGS, 4))
+    }
+    var int wflag = 0
+    for each (a in ARGS) {
+        if (to_string(a) == `-w`) {
+            wflag = 1
+        }
+    }
+    dir_create(`testcase/g5_golden`)
+    print(`== G5 E2E（真机 sshd ` + host + `:` + to_string(port) + `，agent + Mirror + Command 全链路）==`)
+    ck(`启动在登录页`, MODE == 0)
+    e2e_login(user, host, port, pass)
+    ck(`连接 → 进主页`, e2e_wait(cond_of(`main`), 40))
+    e2e_wait(cond_has(`contains`, `$`), 15)
+    // —— 连接即自动部署（on_connect_done → agent_connect；bus_tick agent_poll 推进状态机）——
+    ck(`agent 自动部署 → HELLO 握手 → ready（≤120s）`, g5_wait_agent(120))
+    var dict ast = agent_client.agent_state()
+    print(`    agent: ver=` + to_string(dict_get(ast, `agent_ver`)) + ` proto=v` + to_string(dict_get(ast, `proto_ver`)) + ` caps=` + to_string(dict_get(ast, `caps_count`)))
+    ck(`agent 版本/协议/caps 就位（base64+三族 ≥4）`, str_byte_len(to_string(dict_get(ast, `agent_ver`))) > 0 and to_int(dict_get(ast, `proto_ver`)) == 1 and to_int(dict_get(ast, `caps_count`)) >= 4)
+    ck(`caps 含 sync 功能族`, agent_client.agent_has_cap(`sync`) == 1)
+    // —— PING 往返 → 状态栏 RTT（docs/02 §4：`[已连接] · Nms`，ping_tick 5s 周期）——
+    ck(`ping_tick → RTT ≥ 0（≤20s）`, g5_wait_rtt(20))
+    print(`    RTT = ` + to_string(gui_bus.bus_ping_ms()) + `ms`)
+    g5_settle(300)
+    ck(`状态栏显示 RTT（Nms）`, str_find(gui_bus.bus_status_text(), to_string(gui_bus.bus_ping_ms()) + `ms`) >= 0)
+    // —— 远端任务全链路：新建 → 日志尾随 → NTF 终态 ——
+    main_jump(3)
+    g5_settle(400)
+    gui.act(view_tasks.tk_h_newcmd(), `click`)
+    g5_settle(150)
+    gui.act(view_tasks.tk_h_newcmd_entry(), `set_text`, `echo G5TASK$((6*7)); sleep 1; echo TAIL9`)
+    g5_settle(80)
+    gui.act(view_tasks.tk_h_newcmd_run(), `click`)
+    g5_settle(400)
+    var int tid5 = -1
+    for each (tk in tasks.tasks_snapshot()) {
+        if (to_string(dict_get(tk, `type`)) == `remote` and str_find(to_string(dict_get(tk, `title`)), `G5TASK`) >= 0) {
+            tid5 = to_int(dict_get(tk, `id`))
+        }
+    }
+    ck(`Tasks：GUI 新建远端命令 → 任务注册`, tid5 >= 0)
+    var any tk5 = tasks.tasks_get(tid5)
+    ck(`Tasks：TASK_START → pid 回填 + active`, to_int(dict_get(tk5, `pid`)) > 0 and to_string(dict_get(tk5, `state`)) == `active`)
+    // 日志尾随：bus_agent_log_tick（1s 节流）增量拉取 → 环形日志 → 页内 pane（墙钟期限）。
+    // 等待目标 = 最后一行 TAIL9（任务 echo→sleep 1→echo 两段输出：等首行会在增量
+    // 第二段到达前误判通过/失败，等末行 = 拉取追平证据）。
+    gui.act(view_tasks.tk_h_list(), `select`, g5_find_row(view_tasks.tk_h_list(), `G5TASK`))
+    var int logdeadline = timestamp_ms() + 20000
+    var int logseen = 0
+    while (timestamp_ms() < logdeadline and logseen == 0) {
+        gui.update(300)
+        if (str_find(to_string(gui.text(view_tasks.tk_h_log())), `TAIL9`) >= 0) {
+            logseen = 1
+        }
+    }
+    ck(`Tasks：远端日志尾随（bus 增量拉取 G5TASK42/TAIL9）`, logseen == 1 and str_find(to_string(gui.text(view_tasks.tk_h_log())), `G5TASK42`) >= 0)
+    if (logseen == 0) {
+        // 诊断 dump（定位 GUI 下拉取链路断点）
+        print(`    [dbg] RLOG=` + gui_bus.bus_dbg_rlog())
+        var list dbgtail = tasks.tasks_log_tail(tid5, 50)
+        print(`    [dbg] sel_id=` + to_string(view_tasks.tk_sel_id()) + ` tid5=` + to_string(tid5) + ` tail_lines=` + to_string(list_size(dbgtail)))
+        for each (dln in dbgtail) {
+            print(`    [dbg]   | ` + to_string(dln))
+        }
+        print(`    [dbg] pane=` + str_sub(to_string(gui.text(view_tasks.tk_h_log())), 0, 120))
+    }
+    ck(`Tasks：NTF 终态回写 → done`, g5_wait_remote_done(tid5, 30) == `done`)
+    // —— 终止链路：长任务 → kill（页内 confirm）→ stop_flag → agent_poll TASK_STOP → 远端进程死 ——
+    gui.act(view_tasks.tk_h_newcmd(), `click`)
+    g5_settle(150)
+    gui.act(view_tasks.tk_h_newcmd_entry(), `set_text`, `sleep 60`)
+    g5_settle(80)
+    gui.act(view_tasks.tk_h_newcmd_run(), `click`)
+    g5_settle(400)
+    var int tid6 = -1
+    for each (tk2 in tasks.tasks_snapshot()) {
+        if (to_string(dict_get(tk2, `type`)) == `remote` and to_string(dict_get(tk2, `title`)) == `sleep 60`) {
+            tid6 = to_int(dict_get(tk2, `id`))
+        }
+    }
+    ck(`Tasks：长任务启动（sleep 60）`, tid6 >= 0)
+    gui.act(view_tasks.tk_h_list(), `select`, g5_find_row(view_tasks.tk_h_list(), `sleep 60`))
+    g5_settle(150)
+    gui.act(view_tasks.tk_h_kill(), `click`)
+    g5_settle(150)
+    gui.act(view_tasks.tk_h_yes(), `click`)
+    g5_settle(300)
+    var string st6 = g5_wait_remote_done(tid6, 45)
+    ck(`Tasks：终止 → TASK_STOP → 远端任务终态（非 timeout）`, st6 != `timeout` and st6 != `active`)
+    var dict pr = ef_sh(`pgrep -f "sleep 6[0]" || echo NOPROC`, 30000)
+    if (str_find(to_string(dict_get(pr, `out`)), `NOPROC`) < 0) {
+        print(`    [dbg] pgrep out=` + to_string(dict_get(pr, `out`)))
+        var dict pr2 = ef_sh(`ps -eo pid,ppid,stat,args | grep -v grep | grep "sleep" || true`, 30000)
+        print(`    [dbg] ps: ` + to_string(dict_get(pr2, `out`)))
+    }
+    ck(`Tasks：远端进程确已被杀（pgrep 无果；[0] 括号防 pgrep -f 自匹配 cmdline）`, str_find(to_string(dict_get(pr, `out`)), `NOPROC`) >= 0)
+    // —— Mirror：双向同步两端 sha256 对拍 ——
+    var dict fx5 = ef_sh(`rm -rf g5m && mkdir -p g5m/sub && seq 1 50 > g5m/r1.txt && head -c 65536 /dev/urandom > g5m/rbin.dat && echo RONLY7 > g5m/ronly.txt && echo FX5OK`, 120000)
+    ck(`远端 mirror fixture 就绪（FX5OK）`, to_int(dict_get(fx5, `ok`)) == 1 and str_find(to_string(dict_get(fx5, `out`)), `FX5OK`) >= 0)
+    // 本地 fixture 全新重建（幂等：上轮异常退出残留会让 diff 判成 conflict/skip——rbin 同 size 异内容必踩）
+    var string L5 = ef_abs(`testcase/g5_e2e_local`)
+    g5_rm_rf_local(`testcase/g5_e2e_local`)
+    dir_create(`testcase/g5_e2e_local`)
+    dir_create(`testcase/g5_e2e_local/sub`)
+    file_write(L5 + `/l1.txt`, `seq-not-needed-local-content-1234\n`)
+    file_write_stream(L5 + `/lbin.dat`, crypto_random_bytes(65536))
+    file_write(L5 + `/sub/nested.txt`, `NESTED-G5\n`)
+    main_jump(5)
+    g5_settle(500)
+    ck(`Mirror：连接后自动 ready → 功能面板`, view_mirror.vm_panel_get() == `func`)
+    gui.act(view_mirror.vm_h_ldir(), `set_text`, L5)
+    gui.act(view_mirror.vm_h_rdir(), `set_text`, `g5m`)
+    gui.act(view_mirror.vm_h_radio(0), `toggle`)
+    g5_settle(150)
+    gui.act(view_mirror.vm_h_diff(), `click`)
+    g5_settle(800)
+    var int DL5 = view_mirror.vm_h_list()
+    ck(`Mirror：diff 预览出列表（≥6 条目）`, gui.listbox_count(DL5) >= 6)
+    ck(`Mirror：本地独有 → ↑上传（l1/lbin/nested）`, str_find(to_string(gui.listbox_get(DL5, g5_find_row(DL5, `l1.txt`))), `↑上传`) >= 0 and str_find(to_string(gui.listbox_get(DL5, g5_find_row(DL5, `nested.txt`))), `↑上传`) >= 0)
+    ck(`Mirror：远端独有 → ↓下载（r1/rbin/ronly）`, str_find(to_string(gui.listbox_get(DL5, g5_find_row(DL5, `r1.txt`))), `↓下载`) >= 0 and str_find(to_string(gui.listbox_get(DL5, g5_find_row(DL5, `ronly.txt`))), `↓下载`) >= 0)
+    gui.act(view_mirror.vm_h_apply(), `click`)
+    g5_settle(500)
+    ck(`Mirror：应用（无删除项直接搬运）→ 计数消息`, str_find(view_mirror.vm_msg_get(), `同步完成`) >= 0 and str_find(view_mirror.vm_msg_get(), `失败 0`) >= 0)
+    ck(`Mirror：传输任务全部终态（≤120s）`, g5_wait_xfer_idle(120))
+    // 两端 sha256 对拍（上行 l1/lbin/nested + 下行 r1/rbin/ronly）
+    var string rl1 = ef_remote_sha(`g5m/l1.txt`)
+    ck(`Mirror：l1.txt 两端 sha256 一致（上传）`, rl1 == g5_local_sha(L5 + `/l1.txt`) and str_len(rl1) == 64)
+    var string rlbin = ef_remote_sha(`g5m/lbin.dat`)
+    ck(`Mirror：lbin.dat 64KB 两端 sha256 一致（上传）`, rlbin == g5_local_sha(L5 + `/lbin.dat`))
+    var string rnested = ef_remote_sha(`g5m/sub/nested.txt`)
+    ck(`Mirror：sub/nested.txt 两端一致（子目录上传）`, rnested == g5_local_sha(L5 + `/sub/nested.txt`))
+    ck(`Mirror：r1.txt 两端 sha256 一致（下载）`, ef_remote_sha(`g5m/r1.txt`) == g5_local_sha(L5 + `/r1.txt`) and file_exists(L5 + `/r1.txt`) == 1)
+    ck(`Mirror：rbin.dat 64KB 两端 sha256 一致（下载）`, ef_remote_sha(`g5m/rbin.dat`) == g5_local_sha(L5 + `/rbin.dat`))
+    ck(`Mirror：ronly.txt 两端一致（下载）`, ef_remote_sha(`g5m/ronly.txt`) == g5_local_sha(L5 + `/ronly.txt`))
+    // 同步后再 diff → 两端一致全 skip（幂等面）
+    gui.act(view_mirror.vm_h_diff(), `click`)
+    g5_settle(800)
+    ck(`Mirror：同步后重 diff → 无搬运项（全 skip）`, str_find(to_string(gui.text(view_mirror.vm_h_sum())), `上传 0`) >= 0 and str_find(to_string(gui.text(view_mirror.vm_h_sum())), `下载 0`) >= 0 and str_find(to_string(gui.text(view_mirror.vm_h_sum())), `冲突 0`) >= 0)
+    // 冲突 + 逐条选边：两端同改 r1.txt → conflict → [取远端] → 应用 → 本地 == 远端
+    var dict cfx = ef_sh(`echo CONFLICT-REMOTE-SIDE >> g5m/r1.txt && echo CF5OK`, 30000)
+    ck(`远端冲突改造（CF5OK）`, str_find(to_string(dict_get(cfx, `out`)), `CF5OK`) >= 0)
+    file_write(L5 + `/r1.txt`, file_read(L5 + `/r1.txt`) + `CONFLICT-LOCAL-SIDE\n`)
+    gui.act(view_mirror.vm_h_diff(), `click`)
+    g5_settle(800)
+    ck(`Mirror：两端同改 → !冲突（r1.txt）`, str_find(to_string(gui.listbox_get(DL5, g5_find_row(DL5, `r1.txt`))), `!冲突`) >= 0)
+    gui.act(DL5, `select`, g5_find_row(DL5, `r1.txt`))
+    g5_settle(100)
+    gui.act(view_mirror.vm_h_pick_r(), `click`)
+    g5_settle(200)
+    ck(`Mirror：选边 → !冲突→取远端`, str_find(to_string(gui.listbox_get(DL5, g5_find_row(DL5, `r1.txt`))), `!冲突→取远端`) >= 0)
+    gui.act(view_mirror.vm_h_apply(), `click`)
+    g5_settle(400)
+    ck(`Mirror：选边应用 → 计数`, str_find(view_mirror.vm_msg_get(), `同步完成`) >= 0 and str_find(view_mirror.vm_msg_get(), `应用 1`) >= 0)
+    ck(`Mirror：选边传输终态`, g5_wait_xfer_idle(60))
+    ck(`Mirror：取远端后本地 == 远端（sha 对拍）`, g5_local_sha(L5 + `/r1.txt`) == ef_remote_sha(`g5m/r1.txt`))
+    ck(`Mirror：取远端生效（本地含 CONFLICT-REMOTE-SIDE）`, str_find(file_read(L5 + `/r1.txt`), `CONFLICT-REMOTE-SIDE`) >= 0)
+    // 镜像上传 + 删除：本地删 ronly.txt → delete_remote → 页内 confirm → 远端真删
+    gui.act(view_mirror.vm_h_radio(1), `toggle`)
+    g5_settle(150)
+    file_delete(L5 + `/ronly.txt`)
+    gui.act(view_mirror.vm_h_diff(), `click`)
+    g5_settle(800)
+    ck(`Mirror：镜像上传 → 本地已删 = -删远端（ronly.txt）`, str_find(to_string(gui.listbox_get(DL5, g5_find_row(DL5, `ronly.txt`))), `-删远端`) >= 0)
+    gui.act(view_mirror.vm_h_apply(), `click`)
+    g5_settle(300)
+    ck(`Mirror：删除项 → 页内 confirm 态`, view_mirror.vm_state_get() == `confirm` and str_find(to_string(gui.text(view_mirror.vm_h_confirm_lbl())), `删除`) >= 0)
+    gui.act(view_mirror.vm_h_yes(), `click`)
+    g5_settle(500)
+    ck(`Mirror：确认 → SYNC_APPLY 删远端（applied 1）`, str_find(view_mirror.vm_msg_get(), `应用 1`) >= 0)
+    var dict rmchk = ef_sh(`test -e g5m/ronly.txt && echo STILL || echo GONE5`, 30000)
+    ck(`Mirror：远端 ronly.txt 确已删除（GONE5）`, str_find(to_string(dict_get(rmchk, `out`)), `GONE5`) >= 0)
+    // 按主机持久化落盘（真 ~/.myssh/mirror.json）
+    var dict mg5 = config.config_mirror_get(host)
+    ck(`Mirror：按主机持久化（mirror.json）`, to_int(dict_get(mg5, `found`)) == 1 and to_string(dict_get(mg5, `local_dir`)) == L5)
+    // golden（diff 后终态截图供目视）
+    if (wflag == 1) {
+        file_write_stream(`testcase/g5_golden/e2e_mirror.png`, gui.snapshot(W))
+    }
+    // —— Command：SSH exec 真机执行（不依赖 agent 的通道面）——
+    main_jump(6)
+    g5_settle(500)
+    view_command.vc_test_reload()
+    g5_settle(300)
+    var int CL5 = view_command.vc_h_list()
+    ck(`Command：命令列表载入（种子/已存 ≥1）`, gui.listbox_count(CL5) >= 1)
+    gui.act(CL5, `doubleclick`, g5_find_row(CL5, `系统概览`))
+    g5_settle(150)
+    ck(`Command：双击填入输入区`, str_find(to_string(gui.text(view_command.vc_h_cmd())), `uname`) >= 0)
+    gui.act(view_command.vc_h_run(), `click`)
+    g5_settle(2500)
+    ck(`Command：真机执行 → [code 0] + Linux 回显`, str_find(view_command.vc_resp_text(), `[code 0]`) >= 0 and str_find(view_command.vc_resp_text(), `Linux`) >= 0)
+    // 自定义命令：添加 → 执行 → 删除（commands.json 持久化面）
+    gui.act(view_command.vc_h_add(), `click`)
+    g5_settle(150)
+    gui.act(view_command.vc_h_add_entry(), `set_text`, `echo G5CMD$((6*7))`)
+    g5_settle(80)
+    gui.act(view_command.vc_h_add_ok(), `click`)
+    g5_settle(250)
+    var int addrow = g5_find_row(CL5, `G5CMD`)
+    ck(`Command：添加自定义命令入列`, addrow >= 0)
+    gui.act(CL5, `doubleclick`, addrow)
+    g5_settle(150)
+    gui.act(view_command.vc_h_run(), `click`)
+    g5_settle(2500)
+    ck(`Command：自定义命令执行回显（G5CMD42）`, str_find(view_command.vc_resp_text(), `G5CMD42`) >= 0)
+    gui.act(CL5, `select`, addrow)
+    g5_settle(100)
+    gui.act(view_command.vc_h_del(), `click`)
+    g5_settle(150)
+    gui.act(view_command.vc_h_del_yes(), `click`)
+    g5_settle(200)
+    ck(`Command：删除自定义命令（confirm 态）`, g5_find_row(CL5, `G5CMD`) < 0)
+    if (wflag == 1) {
+        file_write_stream(`testcase/g5_golden/e2e_command.png`, gui.snapshot(W))
+    }
+    // —— 降级页真机流程：agent_shutdown → 降级面板 → 一键部署按钮 → 重新 ready ——
+    // 时序注记：切回 Mirror 页时 on_show 惰性部署即启动（va_ensure_connect），回环下
+    // 重部署 <1s 可达 ready——短窗（150ms）内断言降级面板；按钮点击对 deploying 态幂等
+    // （agent_connect state≠absent 直接返回），msg 证明按钮流程生效。
+    agent_client.agent_shutdown()
+    main_jump(5)
+    g5_settle(150)
+    ck(`Mirror：agent 关停 → 降级面板`, view_mirror.vm_panel_get() == `down`)
+    gui.act(view_mirror.vm_h_deploy(), `click`)
+    g5_settle(100)
+    ck(`Mirror：一键部署按钮 → 连接中提示（b/r 流程）`, str_find(view_mirror.vm_msg_get(), `正在连接 agent`) >= 0)
+    ck(`Mirror：一键重部署 → ready（≤120s）`, g5_wait_agent(120))
+    g5_settle(400)
+    ck(`Mirror：重部署后功能面板恢复`, view_mirror.vm_panel_get() == `func`)
+    // —— shell 页并存：远端后台任务跑 + 切页打字互不干扰（G5 依赖注记面）——
+    main_jump(3)
+    g5_settle(300)
+    gui.act(view_tasks.tk_h_newcmd(), `click`)
+    g5_settle(150)
+    gui.act(view_tasks.tk_h_newcmd_entry(), `set_text`, `sleep 40`)
+    g5_settle(80)
+    gui.act(view_tasks.tk_h_newcmd_run(), `click`)
+    g5_settle(400)
+    var int tid7 = -1
+    for each (tk3 in tasks.tasks_snapshot()) {
+        if (to_string(dict_get(tk3, `type`)) == `remote` and to_string(dict_get(tk3, `title`)) == `sleep 40`) {
+            tid7 = to_int(dict_get(tk3, `id`))
+        }
+    }
+    ck(`并存：后台任务启动（sleep 40）`, tid7 >= 0)
+    main_jump(1)
+    g5_settle(400)
+    e2e_type(`echo G5COEX$((8*9))`)
+    e2e_enter()
+    ck(`并存：后台任务跑时 shell 页正常往返（G5COEX72）`, e2e_wait(cond_has(`contains`, `G5COEX72`), 15))
+    main_jump(3)
+    g5_settle(300)
+    var any tk7 = tasks.tasks_get(tid7)
+    ck(`并存：切页回来任务仍 active`, to_string(dict_get(tk7, `state`)) == `active`)
+    // 收尾：杀后台任务 + 远端/本地 fixture 清理
+    gui.act(view_tasks.tk_h_list(), `select`, g5_find_row(view_tasks.tk_h_list(), `sleep 40`))
+    g5_settle(150)
+    gui.act(view_tasks.tk_h_kill(), `click`)
+    g5_settle(150)
+    gui.act(view_tasks.tk_h_yes(), `click`)
+    g5_settle(300)
+    g5_wait_remote_done(tid7, 45)
+    var dict cl5 = ef_sh(`rm -rf g5m && echo CLEAN5OK`, 60000)
+    ck(`远端清理（CLEAN5OK）`, str_find(to_string(dict_get(cl5, `out`)), `CLEAN5OK`) >= 0)
+    file_delete(L5 + `/l1.txt`)
+    file_delete(L5 + `/lbin.dat`)
+    file_delete(L5 + `/r1.txt`)
+    file_delete(L5 + `/rbin.dat`)
+    file_delete(L5 + `/sub/nested.txt`)
+    if (wflag == 1) {
+        main_jump(5)
+        g5_settle(400)
+        file_write_stream(`testcase/g5_golden/e2e_final.png`, gui.snapshot(W))
+        print(`  (golden 基线已写入：e2e_mirror.png / e2e_command.png / e2e_final.png)`)
+    }
+    file_write_stream(`spikes/out/g5_e2e_final.png`, gui.snapshot(W))
+    print(``)
+    print(`G5 E2E 小结: PASS=` + to_string(PASS) + ` FAIL=` + to_string(FAIL))
+    gui.quit()
+}
+
 // ==================== 主流程 ====================
 
 ARGS = args()
@@ -1522,7 +2325,7 @@ if (list_size(ARGS) > 0) {
     MODE_ARG = to_string(list_get(ARGS, 0))
 }
 
-if (MODE_ARG != `e2e` and MODE_ARG != `e2eg4` and MODE_ARG != `e2efiles`) {
+if (MODE_ARG != `e2e` and MODE_ARG != `e2eg4` and MODE_ARG != `e2efiles` and MODE_ARG != `e2eg5`) {
     try {
         CLI = config.config_parse_cli(ARGS)
     } catch (e) {
@@ -1537,13 +2340,13 @@ FRAME_MAIN = gui.frame(W)
 connmgr.cm_build(FRAME_LOGIN)
 build_main_page()
 
-// 视图注册表（统一协议——docs/02 §3；G4：view_tasks/view_ports 真注册，Files/Mirror/Command = G3/G5）
+// 视图注册表（统一协议——docs/02 §3；G5：六视图全部真注册）
 gui_bus.bus_register_view(`view_shell`, `vs_build`, `vs_refresh`, `vs_on_show`, `vs_on_hide`, `vs_on_reserve_key`)
 gui_bus.bus_register_view(`view_files`, `vf_build`, `vf_refresh`, `vf_on_show`, `vf_on_hide`, `vf_on_reserve_key`)
 gui_bus.bus_register_view(`view_tasks`, `tk_build`, `tk_refresh`, `tk_on_show`, `tk_on_hide`, `tk_on_reserve_key`)
 gui_bus.bus_register_view(`view_ports`, `vp_build`, `vp_refresh`, `vp_on_show`, `vp_on_hide`, `vp_on_reserve_key`)
-gui_bus.bus_register_view(`view_mirror`, ``, ``, ``, ``, ``)
-gui_bus.bus_register_view(`view_command`, ``, ``, ``, ``, ``)
+gui_bus.bus_register_view(`view_mirror`, `vm_build`, `vm_refresh`, `vm_on_show`, `vm_on_hide`, `vm_on_reserve_key`)
+gui_bus.bus_register_view(`view_command`, `vc_build`, `vc_refresh`, `vc_on_show`, `vc_on_hide`, `vc_on_reserve_key`)
 gui_bus.bus_set_callbacks(`on_connect_done`, `on_session_end`, `main_reserved`)
 gui_bus.bus_set_data_fn(`vs_on_data`)
 gui_bus.bus_set_anchor(ANCHOR)
@@ -1554,9 +2357,9 @@ gui.on(W, `resize`, `main_on_resize`)
 gui.on(W, `file_dialog`, `main_on_file_dialog`)
 build_menus()
 
-// 初始页：无参=登录页（ADR-4）；`main`/`selfcheck`/`g4check` 直接主页形态
+// 初始页：无参=登录页（ADR-4）；`main`/`selfcheck`/`g4check`/`g5check` 直接主页形态
 var int START_MAIN = 0
-if (MODE_ARG == `main` or MODE_ARG == `selfcheck` or MODE_ARG == `g4check`) {
+if (MODE_ARG == `main` or MODE_ARG == `selfcheck` or MODE_ARG == `g4check` or MODE_ARG == `g5check`) {
     START_MAIN = 1
 }
 show_page(START_MAIN)
@@ -1587,6 +2390,10 @@ if (MODE_ARG == `selfcheck`) {
     run_e2e_g4()
 } else if (MODE_ARG == `e2efiles`) {
     run_e2e_files()
+} else if (MODE_ARG == `g5check`) {
+    run_g5check()
+} else if (MODE_ARG == `e2eg5`) {
+    run_e2e_g5()
 } else {
     gui.mainloop()
 }

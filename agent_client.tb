@@ -581,6 +581,11 @@ function agent_handle_ntf(frame) :
                     var any ecv = proto.proto_get_field(sub, proto.TAG_EXIT_CODE)
                     if (type_of(ecv) != `notfound`) {
                         ec = proto.proto_val_u32(ecv)
+                        // u32 二进制补码还原有符号（agent 侧负 exit 归一编码：
+                        // 进程异常消失路径 _ec=-1 → wire 4294967295 → 还原 -1）
+                        if (ec > 2147483647) {
+                            ec = ec - 4294967296
+                        }
                     }
                     var int j = 0
                     while (j < list_size(snap)) {
