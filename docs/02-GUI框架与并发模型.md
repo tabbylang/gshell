@@ -89,6 +89,8 @@ on_reserve_key(key,mods) // 全局保留键命中时路由到此；返回 1=已�
 
 **实测补充：程序化「取消焦点」无通道**。`focus(窗口)` 实测不清空（`focus` 属性仍指向上一个被聚焦控件——与 gui 库文档「传窗口则清空焦点」的口径不符，已记语言维护方台账）；`focus(0)` 抛 unknown handle。影响：「无焦点→窗口 handler」只在窗口内**从未聚焦过任何可聚焦控件**时稳定成立；天线一旦聚焦无法退回无焦点态。落地方案：Esc 退出天线 = 焦点交给我方预置的**隐形焦点锚点**（一个常驻、近零尺寸、可聚焦的 button，`enabled` 但视觉隐藏于状态栏角落，Tab 顺序置末），它持有焦点时各键无控件消耗 → 照常落窗口 handler。各视图实现时统一走 `gui_bus` 的这一个锚点。
 
+**G2 实测修订（2026-12-10，`spikes/spike4_anchor_routing.tb`）**：锚点 button 的透传性逐键实测——打印字符/方向/Home/End/PgUp/PgDn/Delete/Backspace/F 键/Esc/Ctrl+字母/Alt+字母/Ctrl+Tab/Ctrl+PageUp 在无绑定时**确实照常落窗口 handler** ✓；但**空格与回车触发的是 button 自身的激活 click（且两者不可分辨）、Tab 直接移焦**——button 自身会消耗这三个键。另：文档「可获得焦点」清单里的 checkbox 实测 `gui_focus` 拒绝（运行时报错，不可编程聚焦）。结论修正：**锚点适合「不需要键盘输入」的视图停车**（G3+ 各页的输入框/列表聚焦态退出）；**终端页例外**——方案 A 主 textarea 直接当天线（[01](01-终端仿真层设计.md) §7「免天线」行），默认焦点就驻 textarea（打字/IME/粘贴/Enter/退格走 change diff，光标导航键走 select 位移解读，剩余键经其 key 绑定上送路由），锚点不参与 shell 页日常输入。
+
 **各页输入焦点默认**：Files/Tasks/Ports/Mirror/Command 各有常驻输入框/列表（焦点自然落控件）；Shell 页默认无焦点（按键全达），天线按需聚焦——[01](01-终端仿真层设计.md) §7。
 
 ## 6. 对话框与文件对话框纪律

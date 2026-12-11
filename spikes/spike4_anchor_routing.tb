@@ -1,0 +1,183 @@
+// spike4_anchor_routing.tb — G2 前置探针：焦点锚点（可聚焦 button）的按键到达性
+//
+// 运行：SDL_VIDEO_DRIVER=offscreen D:/GitHub/Tabby/bin/vm.exe spikes/spike4_anchor_routing.tb
+// 问题（docs/02 §5/ADR-5）：焦点锚点 = 常驻近零尺寸可聚焦 button，「它持有焦点时各键
+// 无控件消耗 → 照常落窗口 handler」。button 用空格/回车做激活（click）、Tab 走焦点循环——
+// 这些键实测是否仍产生 key 事件落窗口 handler？决定 view_shell 默认焦点态的按键链路。
+// 对照：同窗口再放 entry/textarea（Tab 顺序候选），记录每个键到达者 + 注入后焦点落点。
+
+use gui
+
+var int W = 0
+var int BTN = 0
+var int ENTRY = 0
+var int AREA = 0
+var int LBL = 0
+
+var string HIT = ``
+var any LAST_MODS = null
+var int CLICKS = 0
+var int CLICK0 = 0
+
+function win_key(ev) :
+{
+    HIT = `win`
+    LAST_MODS = dict_get(ev, `mods`)
+}
+
+function btn_key(ev) :
+{
+    HIT = `btn`
+    LAST_MODS = dict_get(ev, `mods`)
+}
+
+function btn_click(ev) :
+{
+    CLICKS = CLICKS + 1
+}
+
+var int CHK_COUNT = 0
+
+function chk_change(ev) :
+{
+    CHK_COUNT = CHK_COUNT + 1
+    HIT = `chk-change`
+    LAST_MODS = dict_get(ev, `arg`)
+}
+
+function probe_on(w, key, mods) :
+{
+    HIT = ``
+    LAST_MODS = null
+    CLICK0 = CLICKS
+    gui.focus(w)
+    gui.update(100)
+    gui.inject_key(W, key, mods)
+    gui.update(100)
+    var string src = HIT
+    if (src == ``) {
+        src = `无`
+    }
+    if (CLICKS > CLICK0) {
+        src = src + `+click`
+    }
+    var string m = mods
+    if (m == ``) {
+        m = `-`
+    }
+    print(`| ` + key + `+` + m + ` | ` + src + ` | 焦点后=` + to_string(gui.get(W, `focus`)) + ` |`)
+}
+
+function probe(key, mods) :
+{
+    probe_on(BTN, key, mods)
+}
+
+// ==================== 主流程 ====================
+
+W = gui.window(`spike4`, 480, 320)
+LBL = gui.label(W, `anchor probe`)
+gui.pack(LBL, pady: 4)
+BTN = gui.button(W, `anchor`, command: `btn_click`)
+gui.pack(BTN, pady: 4)
+ENTRY = gui.entry(W, width: 20, command: ``, on_change: ``)
+gui.pack(ENTRY, pady: 4)
+AREA = gui.textarea(W, width: 30, height: 4)
+gui.pack(AREA, pady: 4)
+gui.on(W, `key`, `win_key`)
+gui.on(BTN, `key`, `btn_key`)
+gui.update(100)
+
+print(`handles: W=` + to_string(W) + ` BTN=` + to_string(BTN) + ` ENTRY=` + to_string(ENTRY) + ` AREA=` + to_string(AREA))
+print(`| 键+mods | 到达（win=窗口handler btn=锚点绑定 +click=激活事件） | 注入后焦点 |`)
+
+// —— 焦点在锚点 button（自带 key 绑定）时的到达矩阵 ——
+probe(`A`, ``)
+probe(`Space`, ``)
+probe(`Return`, ``)
+probe(`Tab`, ``)
+probe(`Escape`, ``)
+probe(`Left`, ``)
+probe(`Down`, ``)
+probe(`F1`, ``)
+probe(`Backspace`, ``)
+probe(`Home`, ``)
+probe(`PageDown`, ``)
+probe(`Delete`, ``)
+probe(`A`, `ctrl`)
+probe(`C`, `alt`)
+probe(`Tab`, `ctrl`)
+probe(`Tab`, `ctrl,shift`)
+probe(`PageDown`, `ctrl`)
+probe(`1`, `ctrl`)
+probe(`V`, `ctrl,shift`)
+probe(`I`, `ctrl,shift`)
+
+// —— 对照：焦点在无绑定的可聚焦控件上（应全落窗口 handler）——
+print(``)
+print(`== 对照 D1：焦点在 button2（无 key 绑定）==`)
+var int BTN2 = gui.button(W, `anchor-nobind`, command: `btn_click`)
+gui.pack(BTN2, pady: 4)
+gui.update(100)
+probe_on(BTN2, `A`, ``)
+probe_on(BTN2, `Space`, ``)
+probe_on(BTN2, `Return`, ``)
+probe_on(BTN2, `Tab`, ``)
+probe_on(BTN2, `Left`, ``)
+probe_on(BTN2, `F1`, ``)
+
+print(``)
+print(`== 对照 D2：焦点在 readonly entry（无绑定）==`)
+var int RENTITY = gui.entry(W, width: 4, readonly: true)
+gui.pack(RENTITY, pady: 4)
+gui.update(100)
+probe_on(RENTITY, `A`, ``)
+probe_on(RENTITY, `Space`, ``)
+probe_on(RENTITY, `Return`, ``)
+probe_on(RENTITY, `Tab`, ``)
+probe_on(RENTITY, `Left`, ``)
+probe_on(RENTITY, `Down`, ``)
+probe_on(RENTITY, `F1`, ``)
+probe_on(RENTITY, `Escape`, ``)
+probe_on(RENTITY, `A`, `ctrl`)
+
+print(``)
+print(`== 对照 D3：焦点在 readonly textarea（无绑定）==`)
+var int RAREA = gui.textarea(W, width: 10, height: 2, readonly: true)
+gui.pack(RAREA, pady: 4)
+gui.update(100)
+probe_on(RAREA, `A`, ``)
+probe_on(RAREA, `Space`, ``)
+probe_on(RAREA, `Return`, ``)
+probe_on(RAREA, `Tab`, ``)
+probe_on(RAREA, `Left`, ``)
+probe_on(RAREA, `Down`, ``)
+probe_on(RAREA, `F1`, ``)
+probe_on(RAREA, `Escape`, ``)
+
+print(``)
+print(`== 对照 D4：焦点在 checkbox（无 key 绑定，空间=切换产生 change；其余键应落窗口）==`)
+var int CHK = gui.checkbox(W, `anchor-checkbox`)
+gui.pack(CHK, pady: 4)
+var int CHK_CHANGES = 0
+// 计数走全局（回调需先声明后用于函数）
+CHK_COUNT = 0
+gui.on(CHK, `change`, `chk_change`)
+gui.update(100)
+probe_on(CHK, `A`, ``)
+probe_on(CHK, `Space`, ``)
+probe_on(CHK, `Return`, ``)
+probe_on(CHK, `Tab`, ``)
+probe_on(CHK, `Left`, ``)
+probe_on(CHK, `Down`, ``)
+probe_on(CHK, `Home`, ``)
+probe_on(CHK, `PageDown`, ``)
+probe_on(CHK, `Backspace`, ``)
+probe_on(CHK, `Delete`, ``)
+probe_on(CHK, `Escape`, ``)
+probe_on(CHK, `F1`, ``)
+probe_on(CHK, `A`, `ctrl`)
+print(`  checkbox 自身 change 计数 = ` + to_string(CHK_COUNT))
+
+print(``)
+print(`spike4 结束`)

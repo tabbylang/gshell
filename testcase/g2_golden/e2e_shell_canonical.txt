@@ -1,0 +1,55 @@
+title:gautotest@Juns-Computer: ~
+cursor:2,27 visible=1
+modes:7 25 2004 
+osc: fg=- bg=- cur=-
+pal:-
+screen:
+gautotest@Juns-Computer{p2;d;b}:~{p4;d;b}$ echo G2OK$((100+23))
+G2OK123
+gautotest@Juns-Computer{p2;d;b}:~{p4;d;b}$ 
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+scrollback:
+outq:
+-
+bell:0
+unknown:4
+5c
+5c
+5c
+5c

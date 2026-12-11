@@ -1,0 +1,840 @@
+// view_shell.tb — 终端页（方案 A：textarea 渲染，载体即输入面，docs/03 §1、docs/01 §6-§9）
+//
+// 渲染：buffer 是唯一真相（vt 快照 + 脏区 → 最小控件操作）；行 = 文本 + tag 着色（反显=tag
+// 色交换，bold→亮色映射，其余属性位只记录），光标 = 光标格反显 tag。回看+当前屏全量驻留
+// textarea（原生滚动条/滚轮）；滚动/IL/DL 的行位移经「行身份比对」捕获（vt 只报内容变化行，
+// 位移行靠身份不等触发重画；tag 随编辑平移由库保证）。
+// 输入（实测矩阵 spikes/out/spike2_matrix.txt + spike4）：默认焦点在本 textarea（方案 A 免
+// 天线——真实打字以 change/select 呈现：打印字符/IME 上屏/粘贴 = change diff，Enter = change
+// 换行，退格删除 = change 删段，光标导航键（方向/Home/End/PgUp/PgDn）= select 位移解读；
+// 控件没用掉的键（Escape/F 键/Ctrl+Shift 族…）经本控件 key 绑定 → gui_bus 路由。
+// focus(窗口) 实测不清空焦点（G0），「退出输入态」统一走 gui_bus 焦点锚点（各视图共用）。
+// 数据面：bus 把 chan_data/chan_ext 字节转 on_data → vt_feed；vt 应答（DSR/DA）与 window_change
+// 经注册 sink/event_sink 回来 → conn_send_data/conn_window_change 直调（主线程，快照 API）。
+// 键码/鼠标/粘贴编码全在 vt（本模块只做 GUI 事件归一，鼠标 btn = SGR 序号，左键 0）。
+// 透传保真、ring 日志（tasks 回看）继承。
+
+use gui
+use gui_bus
+use vt
+use tasks
+use ssh_conn as conn
+
+// —— 模块变量（cl 要求：函数体引用的模块变量须在函数之前声明）——
+var int W_AREA = 0
+var int W_PROBE1 = 0             // 字体度量探针（place 出可视区；Δw/98 = 字符宽，逻辑像素）
+var int W_PROBE2 = 0
+var int PAGE = 0
+var int BUILT = 0
+var int CHAR_W = 0
+var int ROW_H = 0
+var int GRID_COLS = 80
+var int GRID_ROWS = 24
+var int SB_VIEW = 0              // textarea 中当前属于回看区的行数（= vt ring 已渲染行数）
+var list CACHE = list_new()      // textarea 行 i ↔ vt 行 dict（身份比对）
+var list RTAGS = list_new()      // 行 i → 该行 tag id 的 list
+var int CUR_TAG = 0
+var int CUR_T_ROW = -1
+var int CUR_T_COL = -1
+var string LAST_TEXT = ``        // change diff 基线（上次刷新后的全文）
+var int BASE_LINE = 0
+var int BASE_COL = 0             // 行内字节偏移（text_linecol 口径）
+var int BASE_TOP = 0
+var int PASTE_PENDING = 0        // Ctrl+Shift+V → edit(paste) → change 走粘贴编码
+var int PASTE_TTL = 0
+var int CLICK_SEEN = 0           // 本批有鼠标按下（其后的 select 归鼠标，不做键解读）
+var int BELLS = 0
+var string LAST_TITLE = `\x00`
+var dict THEME = dict_new()
+var int TASK_ID = -1             // shell 会话输出 ring 日志（tasks，Shell 行为继承）
+var int BAD_COLOR_LOGGED = 0     // 颜色解析失败只打印一次诊断
+var int FOLLOW = 1               // 滚屏跟随：1=新输出滚到底；用户上滚看回看时置 0（docs/03 §1 回看滚动）
+
+// ==================== 装配（统一协议）====================
+
+function vs_build(page_frame) :
+{
+    PAGE = page_frame
+    if (BUILT == 1) {
+        return PAGE
+    }
+    W_AREA = gui.textarea(PAGE, text: ``, width: GRID_COLS, height: GRID_ROWS, wrap: `none`, readonly: false, on_change: `vs_on_change`)
+    gui.on(W_AREA, `select`, `vs_on_select`)
+    gui.on(W_AREA, `key`, `vs_on_key`)
+    gui.on(W_AREA, `press`, `vs_on_press`)
+    gui.on(W_AREA, `release`, `vs_on_release`)
+    gui.on(W_AREA, `wheel`, `vs_on_wheel`)
+    gui.on(W_AREA, `drag`, `vs_on_drag`)
+    gui.describe(W_AREA, name: `terminal`, hint: `终端网格（textarea=渲染载体+输入法/粘贴输入面）`)
+    gui.pack(W_AREA, fill: `both`, expand: true)
+    // 度量探针：宽 100/2 字符（place 出画面、用请求尺寸 → Δw/98 = 字符宽）
+    W_PROBE1 = gui.textarea(PAGE, text: ``, width: 100, height: 1, wrap: `none`, scrollbar: false)
+    W_PROBE2 = gui.textarea(PAGE, text: ``, width: 2, height: 1, wrap: `none`, scrollbar: false)
+    gui.place(W_PROBE1, x: -4000, y: -4000)
+    gui.place(W_PROBE2, x: -4200, y: -4200)
+    THEME = gui.theme()
+    BUILT = 1
+    return PAGE
+}
+
+function vs_measure() :
+{
+    var int w1 = to_int(gui.get(W_PROBE1, `w`))
+    var int w2 = to_int(gui.get(W_PROBE2, `w`))
+    if (w1 > w2 and (w1 - w2) >= 98) {
+        CHAR_W = (w1 - w2) / 98
+    }
+    var int rh = to_int(gui.get(W_AREA, `row_height`))
+    if (rh > 0) {
+        ROW_H = rh
+    }
+}
+
+function vs_on_show() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    vs_measure()
+    // 方案 A：主 textarea 即输入面，焦点默认落它（真实打字/IME/粘贴全走 change/select 通道）
+    gui.focus(W_AREA)
+    gui_bus.bus_set_hint(`点击输入区可用输入法/粘贴 · Esc/F 键=终端 · Ctrl+1..6 跳页`)
+    return 1
+}
+
+function vs_on_hide() :
+{
+    // 离开终端页：焦点交焦点锚点（取消焦点无通道——G0 实测）
+    gui_bus.bus_focus_anchor()
+    return 1
+}
+
+// ==================== 渲染主循环（bus render_flush ≥33ms 调用）====================
+
+function vs_refresh() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    if (CHAR_W <= 0 or ROW_H <= 0) {
+        vs_measure()
+    }
+    var list sb = vt.vt_scrollback_snapshot(0, 100000000)
+    var list screen = vt.vt_screen_snapshot()
+    var list dirty = vt.vt_dirty()
+    var int nsb = list_size(sb)
+    var int nsc = list_size(screen)
+    var int target = nsb + nsc
+    var int changed = 0
+    // 行数对齐：唯一合法增量 = 回看边界追加（ring 未满时 v_sb_push 追加；满时原位覆盖→身份变化）
+    if (target != list_size(CACHE)) {
+        var int delta = nsb - SB_VIEW
+        if (delta > 0 and list_size(CACHE) == SB_VIEW + nsc) {
+            vs_boundary_insert(sb, delta, nsb - delta)
+            SB_VIEW = nsb
+        } else {
+            vs_full_rebuild(sb, screen)
+            SB_VIEW = nsb
+        }
+        changed = 1
+    }
+    // textarea 实际行数 ≠ target：用户编辑（Enter 插行/退格删行/粘贴多行）改了行数，
+    // 逐行重画无法增删行 → 全量重建归一（vt buffer 是唯一真相，set_text 覆盖用户残留）。
+    if (to_int(gui.line_count(W_AREA)) != target) {
+        vs_full_rebuild(sb, screen)
+        SB_VIEW = nsb
+        changed = 1
+    }
+    // 光标 tag 先摘（可能重画其所在行）
+    if (CUR_TAG != 0) {
+        gui.text_tag_remove(W_AREA, CUR_TAG)
+        CUR_TAG = 0
+    }
+    // 脏行索引集（vt_dirty 读清——每行 sticky dirty 字段不可用，否则旧脏行每帧重画，
+    // 违反「cat 大文件 CPU 可忽略」）。键 = 屏区行号字符串。
+    var dict dirtyset = dict_new()
+    for each (di in dirty) {
+        dict_set(dirtyset, to_string(di), 1)
+    }
+    // 行身份/脏区遍历重画
+    var int i = 0
+    while (i < target) {
+        var any rowd = vs_combined_at(sb, screen, i)
+        var bool redraw = list_get(CACHE, i) != rowd
+        var int sidx = i - SB_VIEW
+        if (redraw == 0 and sidx >= 0 and sidx < nsc and dict_has(dirtyset, to_string(sidx))) {
+            redraw = 1
+        }
+        if (redraw == 1) {
+            vs_redraw_line(i, rowd)
+            changed = 1
+        }
+        i = i + 1
+    }
+    // 光标 tag 重打（可见且在屏区内）
+    var dict cur = vt.vt_cursor()
+    CUR_T_ROW = to_int(dict_get(cur, `row`))
+    CUR_T_COL = to_int(dict_get(cur, `col`))
+    if (to_int(dict_get(cur, `visible`)) == 1 and CUR_T_ROW >= 0 and CUR_T_ROW < nsc) {
+        vs_cursor_tag(SB_VIEW + CUR_T_ROW, CUR_T_COL)
+    }
+    // 标题（OSC 0/2 → 本页标签标题）
+    var string t = vt.vt_title()
+    if (t != LAST_TITLE) {
+        LAST_TITLE = t
+        if (str_len(t) > 0) {
+            gui.set_text(PAGE, t)
+        } else {
+            gui.set_text(PAGE, `Shell`)
+        }
+    }
+    // 铃声 → hint 闪烁（G7 打磨，先做状态栏提示）
+    var int bells = vt.vt_bell_count()
+    if (bells != BELLS) {
+        BELLS = bells
+        gui_bus.bus_set_hint(`BELL`)
+    }
+    // vt 应答队列（DSR/DA/window_change）→ sink
+    vt.vt_flush_request()
+    if (PASTE_PENDING == 1) {
+        PASTE_TTL = PASTE_TTL - 1
+        if (PASTE_TTL < 0) {
+            PASTE_PENDING = 0
+        }
+    }
+    // 滚屏跟随：有新内容且处于跟随态 → 滚到底（text_see(-1) = 文末）。
+    // 用户上滚看回看时 FOLLOW=0（vs_on_wheel 置），新输出不拽回；空闲（changed=0）不强制滚动。
+    if (changed == 1 and FOLLOW == 1) {
+        gui.text_see(W_AREA, -1)
+    }
+    // change 基线更新
+    LAST_TEXT = gui.text(W_AREA)
+    vs_rebaseline()
+    return 0
+}
+
+function vs_rebaseline() :
+{
+    var list lc = gui.text_linecol(W_AREA, to_int(gui.get(W_AREA, `caret`)))
+    BASE_LINE = to_int(list_get(lc, 0))
+    BASE_COL = to_int(list_get(lc, 1))
+    BASE_TOP = to_int(gui.get(W_AREA, `top_line`))
+}
+
+function vs_combined_at(list sb, list screen, int i) :
+{
+    if (i < SB_VIEW) {
+        return list_get(sb, i)
+    }
+    return list_get(screen, i - SB_VIEW)
+}
+
+function vs_line_text(dict row) :
+{
+    var string s = ``
+    for each (r in dict_get(row, `runs`)) {
+        s = s + to_string(dict_get(r, `t`))
+    }
+    return s
+}
+
+function vs_boundary_insert(list sb, int delta, int first_new) :
+{
+    // 新行按序插入边界（= 旧回看末尾与首屏行之间），文本 + CACHE/RTAGS 同步；新行立即打标。
+    var int j = 0
+    while (j < delta) {
+        var int line_idx = SB_VIEW + j
+        var int off = to_int(gui.text_index(W_AREA, line_idx))
+        gui.text_insert(W_AREA, off, vs_line_text(list_get(sb, first_new + j)) + `\n`)
+        list_insert(CACHE, line_idx, list_get(sb, first_new + j))
+        list_insert(RTAGS, line_idx, list_new())
+        vs_redraw_line(line_idx, list_get(sb, first_new + j))
+        j = j + 1
+    }
+    return 1
+}
+
+function vs_full_rebuild(list sb, list screen) :
+{
+    // 全量重建（resize/结构大改）：先清全部 tag，再 set_text，再逐行打标。
+    for each (tgs in RTAGS) {
+        for each (tid in tgs) {
+            gui.text_tag_remove(W_AREA, tid)
+        }
+    }
+    if (CUR_TAG != 0) {
+        gui.text_tag_remove(W_AREA, CUR_TAG)
+        CUR_TAG = 0
+    }
+    var string full = ``
+    for each (row in sb) {
+        full = full + vs_line_text(row) + `\n`
+    }
+    var int n = list_size(screen)
+    var int i = 0
+    while (i < n - 1) {
+        full = full + vs_line_text(list_get(screen, i)) + `\n`
+        i = i + 1
+    }
+    if (n > 0) {
+        full = full + vs_line_text(list_get(screen, n - 1))
+    }
+    gui.set_text(W_AREA, full)
+    CACHE = list_new()
+    RTAGS = list_new()
+    for each (row2 in sb) {
+        list_push(CACHE, row2)
+        list_push(RTAGS, list_new())
+    }
+    for each (row3 in screen) {
+        list_push(CACHE, row3)
+        list_push(RTAGS, list_new())
+    }
+    // 打标（文本已就位，只补 tag；无风格行零开销）
+    i = 0
+    while (i < list_size(CACHE)) {
+        var dict r0 = list_get(CACHE, i)
+        var bool styled = false
+        for each (run in dict_get(r0, `runs`)) {
+            if (to_int(dict_get(run, `fg`)) != -1 or to_int(dict_get(run, `bg`)) != -1 or to_int(dict_get(run, `a`)) != 0) {
+                styled = true
+            }
+        }
+        if (styled) {
+            vs_tag_line(i, r0)
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+function vs_redraw_line(int i, dict row) :
+{
+    // 行文本不符 → 替换（换行符保留）；tag 重打。
+    var any tg = list_get(RTAGS, i)
+    if (type_of(tg) == `list`) {
+        for each (tid in tg) {
+            gui.text_tag_remove(W_AREA, tid)
+        }
+    }
+    var int lstart = to_int(gui.text_index(W_AREA, i))
+    var any cur_any = gui.text_line(W_AREA, i)
+    var string cur = ``
+    if (type_of(cur_any) != `notfound`) {
+        cur = to_string(cur_any)
+    }
+    var string want = vs_line_text(row)
+    if (cur != want) {
+        if (str_byte_len(cur) > 0) {
+            gui.text_delete(W_AREA, lstart, lstart + str_byte_len(cur))
+        }
+        if (str_byte_len(want) > 0) {
+            gui.text_insert(W_AREA, lstart, want)
+        }
+    }
+    list_set(RTAGS, i, list_new())
+    vs_tag_line(i, row)
+    list_set(CACHE, i, row)
+    return 1
+}
+
+function vs_tag_line(int i, dict row) :
+{
+    var int lstart = to_int(gui.text_index(W_AREA, i))
+    var dict osc = vt.vt_osc_colors()
+    var int off = 0
+    for each (r in dict_get(row, `runs`)) {
+        var int fg = to_int(dict_get(r, `fg`))
+        var int bg = to_int(dict_get(r, `bg`))
+        var int a = to_int(dict_get(r, `a`))
+        var int blen = str_byte_len(to_string(dict_get(r, `t`)))
+        var int bl = 0
+        if (bit_and(a, 2) != 0) {
+            bl = 1
+        }
+        var int rev = 0
+        if (bit_and(a, 128) != 0) {
+            rev = 1
+        }
+        if (blen > 0 and (fg != -1 or bg != -1 or rev == 1 or bl == 1)) {
+            var string fgx = resolve_color(fg, bl, `fg`, osc)
+            var string bgx = resolve_color(bg, 0, `bg`, osc)
+            if (rev == 1) {
+                var string tmp = fgx
+                fgx = bgx
+                bgx = tmp
+            }
+            if (str_len(fgx) > 0 or str_len(bgx) > 0) {
+                try {
+                    var int tid = gui.text_tag(W_AREA, lstart + off, lstart + off + blen, fg: fgx, bg: bgx)
+                    list_push(list_get(RTAGS, i), tid)
+                } catch (te) {
+                    if (BAD_COLOR_LOGGED == 0) {
+                        BAD_COLOR_LOGGED = 1
+                        print(`gshell: 跳过无法解析的颜色 tag fg=` + to_string(fg) + ` bg=` + to_string(bg) + ` (` + to_string(te) + `)`)
+                    }
+                }
+            }
+        }
+        off = off + blen
+    }
+    return 1
+}
+
+// 颜色编码：-1 默认（主题/OSC 覆盖）；0..255 调色板（bold→亮色 8..15）；≥0x1000000 打包 RGB。
+// OSC 10/11/12 颜色值净化为 gui 可解析格式。应用常发查询 `\x1b]10;?`（vim 启动即发），
+// vt 按设计记 data='?'——这不是颜色，忽略之（回退主题）。真设置时多为 X11 `rgb:RRRR/GGGG/BBBB`
+// （每分量 1-4 位 hex），转 `#rrggbb`；已是 `#hex` 直通；其余无法解析的一律忽略（防 text_tag 崩）。
+function osc_color_to_gui(string s) :
+{
+    if (str_len(s) == 0 or s == `?`) {
+        return ``
+    }
+    if (str_sub(s, 0, 1) == `#`) {
+        return s
+    }
+    if (str_find(s, `rgb:`) == 0) {
+        var list parts = str_split(str_sub(s, 4, str_len(s) - 4), `/`)
+        if (list_size(parts) != 3) {
+            return ``
+        }
+        var string hex = ``
+        var int pi = 0
+        while (pi < 3) {
+            var string comp = to_string(list_get(parts, pi))
+            var int cl = str_len(comp)
+            if (cl == 0) {
+                return ``
+            }
+            // 取高字节：≥2 位取前 2 位；1 位则重复（X11 缩放近似）。comp 本就是 hex 字符。
+            if (cl == 1) {
+                comp = comp + comp
+            }
+            hex = hex + str_sub(comp, 0, 2)
+            pi = pi + 1
+        }
+        return `#` + hex
+    }
+    return ``
+}
+
+function resolve_color(int v, int bold, string which, dict osc) :
+{
+    if (v == -1) {
+        var any ov = dict_get(osc, which)
+        if (type_of(ov) == `string`) {
+            var string ovg = osc_color_to_gui(to_string(ov))
+            if (str_len(ovg) > 0) {
+                return ovg
+            }
+        }
+        var any tv = dict_get(THEME, which)
+        if (type_of(tv) == `string`) {
+            return to_string(tv)
+        }
+        return ``
+    }
+    if (v >= 0 and v < 256) {
+        var int idx = v
+        if (bold == 1 and v <= 7) {
+            idx = v + 8
+        }
+        var any pe = list_get(vt.vt_palette(), idx)
+        if (type_of(pe) == `string`) {
+            return `#` + to_string(pe)
+        }
+        return ``
+    }
+    // 打包 RGB（≥0x1000000）：stream 字节级 hex。注意不能用 chr()+str_to_stream()——
+    // 组件 ≥128 时 chr(c) 是多字节 UTF-8 码点，bytes_to_hexstr 会吐 4 位而非 2 位，颜色串畸形。
+    var stream bs = stream_new()
+    stream_push(bs, bit_and(bit_shr(v, 16), 255))
+    stream_push(bs, bit_and(bit_shr(v, 8), 255))
+    stream_push(bs, bit_and(v, 255))
+    return `#` + stream_to_hexstr(bs)
+}
+
+function vs_cursor_tag(int line_idx, int col) :
+{
+    if (line_idx < 0 or line_idx >= list_size(CACHE)) {
+        return 0
+    }
+    var dict row = list_get(CACHE, line_idx)
+    // 光标格 = 第 col 显示列 → 行内字节偏移。列宽（acc）与字节偏移（bstart）分别累计；
+    // m=1 单宽段每列 1 字节，m=0 宽/簇段整簇高亮。
+    var int acc = 0
+    var int bstart = 0
+    var int boff = -1
+    var int blen = 1
+    for each (r in dict_get(row, `runs`)) {
+        var int w = to_int(dict_get(r, `w`))
+        var int rbytes = str_byte_len(to_string(dict_get(r, `t`)))
+        var int mflag = to_int(dict_get(r, `m`))
+        if (col < acc + w) {
+            if (mflag == 1) {
+                boff = bstart + (col - acc)
+                blen = 1
+            } else {
+                boff = bstart
+                blen = rbytes
+            }
+            break
+        }
+        acc = acc + w
+        bstart = bstart + rbytes
+    }
+    if (boff < 0) {
+        boff = bstart
+    }
+    var dict osc = vt.vt_osc_colors()
+    var int lstart = to_int(gui.text_index(W_AREA, line_idx))
+    var string fgd = resolve_color(-1, 0, `fg`, osc)
+    var string bgd = resolve_color(-1, 0, `bg`, osc)
+    var any curc = dict_get(osc, `cur`)
+    if (type_of(curc) == `string`) {
+        var string curg = osc_color_to_gui(to_string(curc))
+        if (str_len(curg) > 0) {
+            bgd = curg
+        }
+    }
+    try {
+        CUR_TAG = gui.text_tag(W_AREA, lstart + boff, lstart + boff + blen, fg: bgd, bg: fgd)
+    } catch (ce) {
+        CUR_TAG = 0
+    }
+    return 1
+}
+
+// ==================== 输入：change = 纯用户输入信号（打字/IME/粘贴/Enter/退格）====================
+
+function vs_on_change(ev) :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    var string now = gui.text(W_AREA)
+    // 公共前缀/后缀二分（str_sub 按码点；避免逐码点 O(pos) 扫描）
+    var int lo = 0
+    var int hi = str_len(LAST_TEXT)
+    if (str_len(now) < hi) {
+        hi = str_len(now)
+    }
+    while (lo < hi) {
+        var int mid = (lo + hi + 1) / 2
+        if (str_sub(LAST_TEXT, 0, mid) == str_sub(now, 0, mid)) {
+            lo = mid
+        } else {
+            hi = mid - 1
+        }
+    }
+    var int p = lo
+    var int eo = str_len(LAST_TEXT)
+    var int en = str_len(now)
+    lo = 0
+    hi = eo - p
+    if (en - p < hi) {
+        hi = en - p
+    }
+    while (lo < hi) {
+        var int mid2 = (lo + hi + 1) / 2
+        if (str_sub(LAST_TEXT, eo - mid2, mid2) == str_sub(now, en - mid2, mid2)) {
+            lo = mid2
+        } else {
+            hi = mid2 - 1
+        }
+    }
+    eo = eo - lo
+    en = en - lo
+    var string added = ``
+    if (en > p) {
+        added = str_sub(now, p, en - p)
+    }
+    var int removed = eo - p
+    // 删除 → 退格语义（终端事实标准 \x7f，逐删除单元一个）；新增 → 打字直发 / 粘贴通道
+    var int k = 0
+    while (k < removed) {
+        conn.conn_send_data(chr(127))
+        k = k + 1
+    }
+    if (str_byte_len(added) > 0) {
+        if (PASTE_PENDING == 1) {
+            PASTE_PENDING = 0
+            conn.conn_send_data(vt.vt_encode_paste(added))
+        } else {
+            // textarea 把 Enter 归一为换行符 LF；终端 Enter 语义是 CR（docs/01 §6）→ 转换
+            conn.conn_send_data(str_replace_all(added, `\n`, `\r`))
+        }
+    }
+    // 用户编辑破坏 buffer 真相 → 全量自修（screen 行全标脏重画）；输入即回到实时跟随
+    FOLLOW = 1
+    vt.vt_request_redraw()
+    vs_refresh()
+    return 1
+}
+
+// ==================== 输入：select = 光标导航键解读 ====================
+
+function vs_on_select(ev) :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    var int caret = to_int(gui.get(W_AREA, `caret`))
+    var int top = to_int(gui.get(W_AREA, `top_line`))
+    var list lc = gui.text_linecol(W_AREA, caret)
+    var int line = to_int(list_get(lc, 0))
+    var int col = to_int(list_get(lc, 1))
+    var int mods = to_int(dict_get(ev, `mods`))
+    if (CLICK_SEEN == 1) {
+        // 鼠标点击/拖动造成的光标移动：消费之，不做键解读
+        CLICK_SEEN = 0
+        BASE_LINE = line
+        BASE_COL = col
+        BASE_TOP = top
+        return 1
+    }
+    var string key = ``
+    var int dl = line - BASE_LINE
+    var int dc = col - BASE_COL
+    // 单步=方向键，多行=翻页，行内多列=Home/End（select 每轮至多一条，单键单事件假设）
+    if (dl == 1) {
+        key = `down`
+    } else if (dl == -1) {
+        key = `up`
+    } else if (dl > 1) {
+        key = `pagedown`
+    } else if (dl < -1) {
+        key = `pageup`
+    } else if (dc == 1) {
+        key = `right`
+    } else if (dc == -1) {
+        key = `left`
+    } else if (dc > 1) {
+        key = `end`
+    } else if (dc < -1) {
+        key = `home`
+    }
+    BASE_LINE = line
+    BASE_COL = col
+    BASE_TOP = top
+    if (str_len(key) > 0) {
+        var string b = vt.vt_encode_key(key, mods)
+        if (str_len(b) > 0) {
+            conn.conn_send_data(b)
+        }
+    }
+    return 1
+}
+
+// ==================== 输入：key（控件没用掉的键 → 路由）====================
+
+function vs_on_key(ev) :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    // 焦点在本控件时，未被 textarea 用掉的键（Escape/F1/Ctrl+Shift 族…）先到我这里
+    // （G0 矩阵实测）→ 交统一路由（保留键 → 本视图 on_reserve_key → 透传编码）
+    gui_bus.bus_route_key(to_string(dict_get(ev, `key`)), to_int(dict_get(ev, `mods`)))
+    return 1
+}
+
+// 统一编码入口（gui_bus 路由末档）
+function vs_on_reserve_key(key, mods) :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    var string b = vt.vt_encode_key(str_lower(to_string(key)), to_int(mods))
+    if (str_len(b) > 0) {
+        conn.conn_send_data(b)
+        return 1
+    }
+    return 0
+}
+
+// ==================== 输入：鼠标（btn = SGR 序号：左 0 中 1 右 2，滚轮 64/65）====================
+
+function vs_mouse_ev(ev, int btn, int press, int drag) :
+{
+    if (BUILT == 0) {
+        return ``
+    }
+    var int col = 0
+    var int row = 0
+    if (CHAR_W > 0) {
+        col = to_int(dict_get(ev, `x`)) / CHAR_W
+    }
+    if (ROW_H > 0) {
+        row = to_int(dict_get(ev, `y`)) / ROW_H
+    }
+    var dict m = dict_new()
+    dict_set(m, `btn`, btn)
+    dict_set(m, `col`, col)
+    dict_set(m, `row`, row)
+    dict_set(m, `press`, press)
+    dict_set(m, `drag`, drag)
+    return vt.vt_encode_mouse(m)
+}
+
+function vs_on_press(ev) :
+{
+    CLICK_SEEN = 1
+    var string b = vs_mouse_ev(ev, to_int(dict_get(ev, `button`)) - 1, 1, 0)
+    if (str_len(b) > 0) {
+        conn.conn_send_data(b)
+    }
+    return 1
+}
+
+function vs_on_release(ev) :
+{
+    var string b = vs_mouse_ev(ev, to_int(dict_get(ev, `button`)) - 1, 0, 0)
+    if (str_len(b) > 0) {
+        conn.conn_send_data(b)
+    }
+    return 1
+}
+
+function vs_on_drag(ev) :
+{
+    CLICK_SEEN = 1
+    var string b = vs_mouse_ev(ev, to_int(dict_get(ev, `button`)) - 1, 1, 1)
+    if (str_len(b) > 0) {
+        conn.conn_send_data(b)
+    }
+    return 1
+}
+
+function vs_on_wheel(ev) :
+{
+    // 1006 开 → 转发滚轮（vt 内部门控，返回空 = 未开 → 原生滚动 + 跟随态切换）
+    var int dy = to_int(dict_get(ev, `arg`))
+    var int btn = 65
+    if (dy >= 0) {
+        btn = 64
+    }
+    var string b = vs_mouse_ev(ev, btn, 1, 0)
+    if (str_len(b) > 0) {
+        conn.conn_send_data(b)
+    } else {
+        // 本地回看滚动：上滚暂停跟随（看历史），下滚恢复跟随（回实时）
+        if (dy > 0) {
+            FOLLOW = 0
+        } else {
+            FOLLOW = 1
+        }
+    }
+    return 1
+}
+
+// ==================== 粘贴（全局保留键经 main 打到这里）====================
+
+function vs_request_paste() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    PASTE_PENDING = 1
+    PASTE_TTL = 3
+    gui.edit(W_AREA, `paste`)
+    return 1
+}
+
+function vs_focus_input() :
+{
+    if (BUILT == 0) {
+        return 0
+    }
+    gui.focus(W_AREA)
+    return 1
+}
+
+// ==================== 数据面（gui_bus 上行）与 vt sink ====================
+
+function vs_on_data(s) :
+{
+    // bus 送来的 chan_data/chan_ext 字节（stream）
+    if (type_of(s) != `stream`) {
+        return 0
+    }
+    vt.vt_feed(s)
+    if (TASK_ID >= 0) {
+        for each (seg in stream_split(s, 10)) {
+            tasks.tasks_log_append(TASK_ID, stream_to_str(seg))
+        }
+    }
+    return 1
+}
+
+function vs_vt_sink(string bytes) :
+{
+    // vt 应答队列（DSR/DA…）——非 window_change 条目到这里
+    conn.conn_send_data(bytes)
+    return 1
+}
+
+function vs_vt_event_sink(string msg) :
+{
+    if (msg == `window_change`) {
+        conn.conn_window_change(to_int(list_get(vt.vt_size(), 0)), to_int(list_get(vt.vt_size(), 1)))
+    }
+    return 1
+}
+
+// ==================== 会话/尺寸 ====================
+
+function vs_vt_init(int cols, int rows) :
+{
+    // 会话建立时初始化 vt（渲染层持有 textarea；清空上次会话残留）
+    vt.vt_init(cols, rows, 10000)
+    if (CUR_TAG != 0) {
+        gui.text_tag_remove(W_AREA, CUR_TAG)
+        CUR_TAG = 0
+    }
+    CACHE = list_new()
+    RTAGS = list_new()
+    SB_VIEW = 0
+    gui.set_text(W_AREA, ``)
+    LAST_TEXT = ``
+    return 1
+}
+
+function vs_session_start(string label) :
+{
+    TASK_ID = tasks.tasks_register(`shell`, label)
+    vt.vt_set_sink(`vs_vt_sink`)
+    vt.vt_set_event_sink(`vs_vt_event_sink`)
+    BELLS = vt.vt_bell_count()
+    LAST_TITLE = `\x00`
+    return 1
+}
+
+function vs_session_stop() :
+{
+    TASK_ID = -1
+    return 1
+}
+
+function vs_on_resize(int cols, int rows) :
+{
+    if (cols < 20) {
+        cols = 20
+    }
+    if (rows < 6) {
+        rows = 6
+    }
+    GRID_COLS = cols
+    GRID_ROWS = rows
+    vt.vt_resize(cols, rows)
+    // 行数变化 → 下一拍 full 重建（CACHE 尺寸不齐自然触发）
+    return 1
+}
+
+function vs_metrics() :
+{
+    var list out = list_new()
+    list_push(out, CHAR_W)
+    list_push(out, ROW_H)
+    return out
+}

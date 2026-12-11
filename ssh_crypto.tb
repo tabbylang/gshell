@@ -530,6 +530,16 @@ function crypto_session_id() :
     return dict_get(STATE, `session_id`)
 }
 
+// 新建连接（非 rekey）前清空 session_id，令本次 KEX 的 H 成为新会话首轮 H。
+// rekey 走 KEX 重协商但不经 transport_connect，不调本函数 → session_id 跨 rekey 不变（RFC 4253 §7.3）。
+// 修复：同进程二次连接复用旧 session_id → KDF 派生错密钥 → 服务端 MAC 校验失败
+// （sshd: "message authentication code incorrect [preauth]"）。transport_connect 每条新连接调用本函数。
+function crypto_new_session() :
+{
+    dict_remove(STATE, `session_id`)
+    return 0
+}
+
 // ==================== 按包加解密门面（docs/01 §3.4，两后端）====================
 //
 // 契约：transport 负责 BPP 分帧（packet_length / padding_length / padding 组装与对齐）与读泵，

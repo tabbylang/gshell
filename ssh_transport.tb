@@ -742,6 +742,9 @@ function transport_connect(host, port, timeout_ms) :
     dict_set(CONN, `seq_out`, 0)
     dict_set(CONN, `rxq`, list_new())
     dict_set(CONN, `rekey_requested`, 0)
+    // 新连接：清 crypto 会话级状态（session_id），否则同进程二次连接会复用旧 session_id
+    // → KDF 派生错密钥 → 服务端 MAC 校验失败（同进程二次连接缺陷，docs/01 §11.3）。
+    c.crypto_new_session()
     // 复位错误字段，消除上一次连接残留的 peer_closed 噪声（docs/02 §11.2）
     dict_set(CONN, `error_code`, ``)
     dict_set(CONN, `error_msg`, ``)

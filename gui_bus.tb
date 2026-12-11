@@ -1,19 +1,44 @@
-// gui_bus.tb — GUI 层与快照层的数据总线（G0 空壳：注册表 + tick 骨架）
+// gui_bus.tb — GUI 层与快照层的数据总线（G2 实装，docs/02 §2/§3/§5）
 //
-// 完整职责见 docs/02 §3：下行直调快照导出函数、上行 bus_tick 拉取、即时通道 gui.post、
-// 视图注册表、键盘保留键入口。本卡只落两个骨架件：
-//   1. 视图注册表（名字 → 统一协议各函数名；G2 起各视图真注册）；
-//   2. bus_tick 定时器（30ms 节拍——G0 只演示：驱动状态栏文本；数据面拉取 G2 接入）。
-// 铁律（C8）：本模块全部函数只在主线程调用（mainloop 派发的 handler / 定时器）。
+// 职责：视图注册表（统一协议 build/on_show/on_hide/refresh/on_reserve_key）；
+// bus_tick 30ms 拉快照层上报面（conn 事件抽取/任务 tick/sftp/shfs/fwd/agent 轮询/keepalive）；
+// render_flush ≥33ms 调当前视图 refresh；即时通道 gui.post（仅连接完成用——emit 唯一入口）；
+// 焦点锚点（程序化取消焦点无通道的落地面，ADR-5/G0 实测，spike4 补充：锚点 button 上
+// 空格/回车触发的是激活 click、Tab 移焦——其余键照旧落窗口 handler）；键盘路由分层
+// （保留键 → 当前视图 on_reserve_key → 透传编码）。
+// 铁律（C8）：本模块全部函数只在主线程调用（mainloop 派发的 handler/定时器/post 回调）；
+// emit 任务里只许 gui.post。跨模块函数名 invoke（G0 实测可解析）。
 
 use gui
+use tasks
+use ssh_conn as conn
+use sftp
+use shfs
+use fwd
+use agent_client
 
 var dict VIEWS = dict_new()
+var string ACTIVE = ``
 var int TICK = 0
+var int RENDER_TICKS = 0
 var int STATUS_LBL = 0
+var int HINT_LBL = 0
+var int ANCHOR = 0
+var string ANCHOR_LABEL = `·`        // 常驻状态栏角落的近零尺寸可聚焦 button
+
+// 即时通道 + 连接 worker（Shell main CONNECT_JOB 同款：worker 写共享 dict，post 回主线程）
+var dict CONNECT_JOB = dict_new()    // busy/done/res
+var dict CONNECT_CFG = dict_new()
+var int PENDING_CONNECT = 0          // 延迟 emit 标志（bus_connect_async 置，bus_tick 发）
+var string ON_CONNECT_DONE = ``      // main 回调（函数名，收 res dict）
+var string ON_SESSION_END = ``       // main 回调（函数名，收 reason 字符串）
+var string RESERVED_HANDLER = ``     // main 保留键回调（函数名，收 key,mods → 1=消费）
+var string DATA_FN = ``              // 数据上行（view_shell 函数名，收 stream）
+var string BUS_VIEW_NAME = `view_shell`  // 当前唯一实装视图（其余 G3–G5）
+
+// ==================== 注册表与协议派发 ====================
 
 // 统一视图协议（docs/02 §3）：各参数为函数名字符串，空串 = 未实现。
-// G0 只存名字（机制占位）；G2 起 bus_tick 按注册表调 refresh。
 function bus_register_view(name, build_fn, refresh_fn, on_show_fn, on_hide_fn, on_reserve_key_fn) :
 {
     var dict v = dict_new()
@@ -30,28 +55,365 @@ function bus_view_count() :
     return dict_size(VIEWS)
 }
 
-// 状态栏文本入口（G2 起由 bus_tick 按快照真值拼装；G0 骨架显示 tick 心跳）
-function bus_set_status(text) :
+function bus_call_slot(string view_name, string slot) :
 {
-    if (STATUS_LBL != 0) {
-        gui.set_text(STATUS_LBL, text)
+    var any v = dict_get(VIEWS, view_name)
+    if (type_of(v) == `notfound`) {
+        return 0
     }
+    var string fn = to_string(dict_get(v, slot))
+    if (str_len(fn) == 0) {
+        return 0
+    }
+    var list a = list_new()
+    return invoke(fn, a)
+}
+
+// 切页协议（main 在 tab change / 程序化跳转后调用）：旧页 on_hide → 换 ACTIVE → 新页 on_show。
+function bus_set_active_view(name) :
+{
+    if (ACTIVE != `` and ACTIVE != name) {
+        bus_call_slot(ACTIVE, `on_hide`)
+    }
+    ACTIVE = name
+    bus_call_slot(ACTIVE, `on_show`)
+    bus_update_status()
+    return 1
+}
+
+function bus_active_view() :
+{
+    return ACTIVE
+}
+
+// ==================== 装配挂钩 ====================
+
+function bus_set_status_lbl(lbl) :
+{
+    STATUS_LBL = lbl
+}
+
+function bus_set_hint_lbl(lbl) :
+{
+    HINT_LBL = lbl
+}
+
+function bus_set_anchor(w) :
+{
+    ANCHOR = w
+}
+
+function bus_focus_anchor() :
+{
+    // 「取消焦点」落地面（G0 实测 focus(窗口) 不清空）。锚点自身的空格/回车是激活事件、
+    // Tab 移焦（spike4 实测）——其余键照常落窗口 handler。
+    if (ANCHOR != 0) {
+        gui.focus(ANCHOR)
+        return 1
+    }
+    return 0
+}
+
+function bus_set_callbacks(string connect_done_fn, string session_end_fn, string reserved_fn) :
+{
+    ON_CONNECT_DONE = connect_done_fn
+    ON_SESSION_END = session_end_fn
+    RESERVED_HANDLER = reserved_fn
+}
+
+function bus_set_data_fn(string fn) :
+{
+    DATA_FN = fn
+}
+
+// ==================== 键盘路由（docs/02 §5）====================
+
+// 窗口 handler 与控件级 key handler 的统一入口：保留键 → 当前视图 on_reserve_key → 未消费返回 0。
+function bus_route_key(key, mods) :
+{
+    if (str_len(RESERVED_HANDLER) > 0) {
+        var list a = list_new()
+        list_push(a, key)
+        list_push(a, mods)
+        var any r = invoke(RESERVED_HANDLER, a)
+        if (type_of(r) == `int` and r == 1) {
+            return 1
+        }
+    }
+    return bus_call_slot2(ACTIVE, `on_reserve_key`, key, mods)
+}
+
+function bus_call_slot2(string view_name, string slot, string key, int mods) :
+{
+    var any v = dict_get(VIEWS, view_name)
+    if (type_of(v) == `notfound`) {
+        return 0
+    }
+    var string fn = to_string(dict_get(v, slot))
+    if (str_len(fn) == 0) {
+        return 0
+    }
+    var list a = list_new()
+    list_push(a, key)
+    list_push(a, mods)
+    var any r = invoke(fn, a)
+    if (type_of(r) == `int` and r == 1) {
+        return 1
+    }
+    return 0
+}
+
+// ==================== 连接（即时通道，emit→post 唯一跨线程入口）====================
+
+event bus_connect_worker() :
+body:
+{
+    var dict res = dict_new()
+    try {
+        res = conn.conn_connect(CONNECT_CFG)
+    } catch (e) {
+        // conn_connect 内部已 catch 多数失败并返回 ok=0；此处兜底防意外抛出导致
+        // emit 任务死亡、busy 永久卡 1、bus_tick 永不恢复抽包（静默挂死）。
+        dict_set(res, `ok`, 0)
+        dict_set(res, `error`, `连接异常: ` + to_string(e))
+    }
+    dict_set(CONNECT_JOB, `res`, res)
+    dict_set(CONNECT_JOB, `done`, 1)
+    if (gui.post(`bus_onpost`, 1) == false) {
+        // 排队失败（理论上不该发生）：置标志让 bus_tick 下一拍兜底派发
+        dict_set(CONNECT_JOB, `post_failed`, 1)
+    }
+}
+
+// 主线程调用：把阻塞式 conn_connect 放后台；完成后经 post 回调 ON_CONNECT_DONE(res)。
+// 并发铁律：同一时刻仅一条连接在建立（busy 拒第二笔，同 Shell）。
+function bus_connect_async(cfg) :
+{
+    if (dict_get(CONNECT_JOB, `busy`) == 1) {
+        return 0
+    }
+    dict_clear(CONNECT_CFG)
+    // dict_keys 返回逗号分隔串（Tabby 语义），先 str_split 再拷
+    var list klist = str_split(dict_keys(cfg), `,`)
+    var int i = 0
+    while (i < list_size(klist)) {
+        var string k = to_string(list_get(klist, i))
+        dict_set(CONNECT_CFG, k, dict_get(cfg, k))
+        i = i + 1
+    }
+    dict_set(CONNECT_JOB, `busy`, 1)
+    dict_set(CONNECT_JOB, `done`, 0)
+    dict_set(CONNECT_JOB, `post_failed`, 0)
+    // 延迟 emit：不在 gui 事件 handler 内直接 emit（重连时该上下文下 emit 任务不被调度，
+    // 实测 worker 永不执行）；改置标志，由 bus_tick（主线程定时器上下文）发出 emit。
+    PENDING_CONNECT = 1
+    return 1
+}
+
+function bus_onpost(tag) :
+{
+    if (tag != 1) {
+        return 0
+    }
+    bus_deliver_connect()
+    return 1
+}
+
+function bus_deliver_connect() :
+{
+    if (dict_get(CONNECT_JOB, `done`) != 1) {
+        return 0
+    }
+    dict_set(CONNECT_JOB, `busy`, 0)
+    dict_set(CONNECT_JOB, `done`, 0)
+    var any res = dict_get(CONNECT_JOB, `res`)
+    if (str_len(ON_CONNECT_DONE) > 0 and type_of(res) == `dict`) {
+        var list a = list_new()
+        list_push(a, res)
+        invoke(ON_CONNECT_DONE, a)
+    }
+    return 1
+}
+
+// ==================== bus_tick（30ms 数据面）与 render_flush（≥33ms 渲染）====================
+
+function bus_connecting() :
+{
+    if (dict_has(CONNECT_JOB, `busy`)) {
+        return to_int(dict_get(CONNECT_JOB, `busy`))
+    }
+    return 0
 }
 
 function bus_tick(ev) :
 {
     TICK = TICK + 1
-    gui.set_text(STATUS_LBL, `未连接 · —   |   bus tick ` + to_string(TICK))
+    // 延迟 emit：在主线程定时器上下文发出连接 worker（而非 gui 事件 handler 内）
+    if (PENDING_CONNECT == 1) {
+        PENDING_CONNECT = 0
+        emit bus_connect_worker()
+    }
+    // 连接建立中：connect worker（emit 任务）独占 transport rxq 做 KEX/认证，主线程绝不能
+    // 调 conn_drain_events 抽包——否则偷走认证响应包，conn_connect 超时（单读者铁律 C9）。
+    // 此前 E2E 认证失败（service_request_failed / sshd Timeout before authentication）即此因。
+    if (bus_connecting() == 1) {
+        // 仅读共享 dict 做 post 排队失败兜底，不碰 transport
+        if (dict_get(CONNECT_JOB, `post_failed`) == 1 and dict_get(CONNECT_JOB, `done`) == 1) {
+            dict_set(CONNECT_JOB, `post_failed`, 0)
+            bus_deliver_connect()
+        }
+        bus_update_status()
+        return TICK
+    }
+    // 上行：conn 事件抽取（唯一 rxq 消费方）→ 数据路由给视图；会话结束事件交 main
+    var list evs = conn.conn_drain_events()
+    var int i = 0
+    while (i < list_size(evs)) {
+        bus_on_conn_event(list_get(evs, i))
+        i = i + 1
+    }
+    if (conn.conn_is_connected() == 1) {
+        // Shell 主循环等价（docs/02 §2）：任务推进 + 传输/转发/agent 轮询 + keepalive。
+        var list snap = tasks.tasks_snapshot()
+        var int k = 0
+        while (k < list_size(snap)) {
+            var dict tsk = list_get(snap, k)
+            if (to_string(dict_get(tsk, `state`)) == `active`) {
+                tasks.tasks_tick(dict_get(tsk, `id`))
+            }
+            k = k + 1
+        }
+        sftp.sftp_poll()
+        shfs.shfs_poll()
+        fwd.fwd_poll()
+        agent_client.agent_poll()
+        conn.conn_keepalive_tick()
+    }
+    // post 排队失败兜底（正常路径走 bus_onpost）
+    if (dict_get(CONNECT_JOB, `post_failed`) == 1 and dict_get(CONNECT_JOB, `done`) == 1) {
+        dict_set(CONNECT_JOB, `post_failed`, 0)
+        bus_deliver_connect()
+    }
+    bus_update_status()
+    return TICK
 }
 
-function bus_start(status_lbl) :
+function bus_render_tick(ev) :
 {
-    STATUS_LBL = status_lbl
-    gui.every(500, `bus_tick`)
+    RENDER_TICKS = RENDER_TICKS + 1
+    bus_call_slot(ACTIVE, `refresh`)
+    return RENDER_TICKS
 }
 
-// G0 自检用只读访问器
 function bus_tick_count() :
 {
     return TICK
+}
+
+function bus_render_tick_count() :
+{
+    return RENDER_TICKS
+}
+
+function bus_start(status_lbl, hint_lbl) :
+{
+    STATUS_LBL = status_lbl
+    HINT_LBL = hint_lbl
+    gui.every(30, `bus_tick`)
+    gui.every(40, `bus_render_tick`)   // render_flush ≥33ms（docs/02 §2）
+    return 1
+}
+
+// ==================== 状态栏组装（docs/02 §4）====================
+
+function bus_status_text() :
+{
+    var string s = ``
+    if (conn.conn_is_connected() == 1) {
+        s = `● 已连接`
+    } else {
+        s = `● 未连接`
+    }
+    s = s + `   |   `
+    var list snap = tasks.tasks_snapshot()
+    var int active = 0
+    var int speed_total = 0
+    var int j = 0
+    while (j < list_size(snap)) {
+        var dict tsk = list_get(snap, j)
+        if (to_string(dict_get(tsk, `state`)) == `active`) {
+            active = active + 1
+            speed_total = speed_total + to_int(dict_get(tsk, `speed_bps`))
+        }
+        j = j + 1
+    }
+    s = s + to_string(active) + ` 任务`
+    if (active > 0 and speed_total > 0) {
+        s = s + ` · ` + tasks.tasks_one_decimal(speed_total, `B/s`)
+    }
+    var string hint = ``
+    if (HINT_LBL != 0) {
+        hint = gui.text(HINT_LBL)
+    }
+    if (str_len(hint) > 0) {
+        s = s + `   |   ` + hint
+    }
+    return s
+}
+
+function bus_set_status(text) :
+{
+    // 兼容 G0 骨架入口：直接写状态栏（G6 起各视图 hint 经 bus_set_hint 汇入）
+    if (HINT_LBL != 0) {
+        gui.set_text(HINT_LBL, text)
+    }
+    if (STATUS_LBL != 0) {
+        gui.set_text(STATUS_LBL, bus_status_text())
+    }
+}
+
+function bus_set_hint(text) :
+{
+    if (HINT_LBL != 0) {
+        gui.set_text(HINT_LBL, text)
+    }
+    if (STATUS_LBL != 0) {
+        gui.set_text(STATUS_LBL, bus_status_text())
+    }
+}
+
+function bus_update_status() :
+{
+    if (STATUS_LBL != 0) {
+        gui.set_text(STATUS_LBL, bus_status_text())
+    }
+}
+
+// ==================== conn 事件分发（bus_tick 内，主线程）====================
+
+function bus_on_conn_event(ev) :
+{
+    var string t = to_string(dict_get(ev, `type`))
+    if (t == `chan_data` or t == `chan_ext`) {
+        if (str_len(DATA_FN) > 0) {
+            var list a = list_new()
+            list_push(a, dict_get(ev, `data`))
+            invoke(DATA_FN, a)
+        }
+        return 1
+    }
+    if (t == `global_reply`) {
+        fwd.fwd_on_global_reply(ev)
+        return 1
+    }
+    if (t == `disconnect` or t == `conn_state` or t == `exit_status`) {
+        // 会话结束（断开/远端 shell 退出）→ 交 main（回登录页，列表保留——docs/02 §4）
+        if (str_len(ON_SESSION_END) > 0) {
+            var list a = list_new()
+            list_push(a, t)
+            invoke(ON_SESSION_END, a)
+        }
+        return 1
+    }
+    return 0
 }

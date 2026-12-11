@@ -1881,6 +1881,39 @@ function vt_unknown_log() :
     return V_UNK
 }
 
+// 渲染层查表口（G2 接线用，纯只读）：当前调色板（256 项 `rrggbb`，含 OSC 4 覆盖）
+// 与 OSC 10/11/12 覆盖（空串 = 未设置，用主题默认）。
+function vt_palette() :
+{
+    return V_PAL
+}
+
+function vt_size() :
+{
+    var list out = list_new()
+    list_push(out, V_COLS)
+    list_push(out, V_ROWS)
+    return out
+}
+
+function vt_cursor() :
+{
+    var dict out = dict_new()
+    dict_set(out, `row`, V_CY)
+    dict_set(out, `col`, V_CX)
+    dict_set(out, `visible`, V_DECTCEM)
+    return out
+}
+
+function vt_osc_colors() :
+{
+    var dict out = dict_new()
+    dict_set(out, `fg`, V_OSC_FG)
+    dict_set(out, `bg`, V_OSC_BG)
+    dict_set(out, `cur`, V_OSC_CUR)
+    return out
+}
+
 function vt_modes_snapshot() :
 {
     var list out = list_new()

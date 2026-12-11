@@ -5,8 +5,19 @@
 
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SHELL_REPO="${SHELL_REPO:-$ROOT/../Shell}"
-BASE=5f3df6b
+# Shell 基线仓库：默认自动探测同级 Shell / myssh（项目曾改名），可用 SHELL_REPO 覆盖。
+if [ -n "${SHELL_REPO:-}" ]; then
+    :
+elif [ -d "$ROOT/../Shell/.git" ]; then
+    SHELL_REPO="$ROOT/../Shell"
+elif [ -d "$ROOT/../myssh/.git" ]; then
+    SHELL_REPO="$ROOT/../myssh"
+else
+    SHELL_REPO="$ROOT/../Shell"
+fi
+# 基线提交：5e76c1c = 5f3df6b + 同进程二次连接修复（crypto session_id 重置）。
+# gshell G2 发现该快照 bug，按 docs/00 §10 ADR-1 双打纪律回灌 myssh 并 bump 基线于此。
+BASE=5e76c1c
 
 FILES="ssh_wire.tb ssh_crypto.tb ssh_transport.tb ssh_keys.tb ssh_auth.tb
 ssh_channel.tb ssh_conn.tb sftp.tb shfs.tb scp.tb fwd.tb

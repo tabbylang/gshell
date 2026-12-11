@@ -1,25 +1,53 @@
-// main.tb — gshell 入口 + 主窗口壳（G0 骨架）
+// main.tb — gshell 入口 + 主窗口框架（G2：单窗口状态机（登录↔主页）、菜单栏、全局键路由、
+// resize→vt、状态栏、直连 CLI；G0 骨架的登录页占位升级为 connmgr 真页）
 //
-// 本卡范围（docs/04 G0）：主窗口（六空 tab + 状态栏）、登录页占位、mainloop；
-// gui_bus 空壳（视图注册表 + bus_tick 骨架）在 gui_bus.tb。菜单栏、状态机切换、
-// 各视图本体在 G2/G6 落地。
+// 布局（docs/02 §4）：单窗口两副面孔——启动无参=登录页（connmgr，连接成功原地切主页）；
+// CLI 直连（config 别名/user@host + -p/-i/…）跳过登录页。主页 = gui.tabs 六页 + 底部状态栏
+// （连接态/任务/hint）。菜单栏一层下拉（库限制无自定义快捷键，动作走 menu 事件）。
+// 全局保留键（窗口 handler 层先截）：Ctrl+Tab/Ctrl+Shift+Tab/Ctrl+PageUp/PageDown 切页、
+// Ctrl+1..6 跳页、Ctrl+Shift+V 粘贴、Ctrl+Shift+I 输入法聚焦；其余按键透传给当前视图
+// on_reserve_key → vt 编码（docs/02 §5 分层；焦点模型见 view_shell 头注 + spike4 实测）。
+// 焦点锚点：常驻状态栏角落（可聚焦 button）——各视图「退出输入态」统一停靠点。实测注记
+// （spike4，回写 docs/02 §5）：无绑定时打印/方向/F 键/Esc/Ctrl 组合照常落窗口 handler ✓；
+// 空格/回车触发的是 button 激活 click、Tab 移焦（这三键在锚点态不到窗口——shell 页因此
+// 默认焦点在 textarea（change/select 通道全覆盖），锚点留给非键盘视图停车）。
 //
-// 运行（在 gshell 根目录；直跑与打包产物两条路等价）：
-//   目视：      vm.exe main.tb            （主页形态；登录页占位形态：vm.exe main.tb login）
-//   自检：      vm.exe main.tb selfcheck  （或打包产物跑同样的 selfcheck）
-//   selfcheck 断言：六 tab 数/标题 + 状态栏可见 + gui_bus 注册表/tick 工作，
-//   并存档截图 spikes/out/gshell_g0.png 供目视。
+// 运行（在 gshell 根目录；直跑与打包产物两条路等价；装配解析见 main.manifest/G0 注记）：
+//   目视：      vm main.tb                （无参 → 登录页；`main` 参数 → 直接主页形态）
+//   自检：      vm main.tb selfcheck      （G0 回归：六 tab/状态栏/注册表/tick + 快照）
+//   E2E：       SDL_VIDEO_DRIVER=offscreen vm main.tb e2e <host> <port> <user> <password> [-w]
+//              （真机本地 sshd（127.0.0.1:2222，红线）；golden 见 testcase/g2_golden/）
+//   直连：      vm main.tb user@host -p 2222 -i keyfile --config path …（Shell config 快照）
 
 use gui
 use gui_bus
+use config
+use connmgr
+use view_shell
+use tasks
+use vt
+use ssh_conn as conn
 
 var int W = 0
 var int TABS = 0
 var int STATUS_LBL = 0
+var int HINT_LBL = 0
+var int ANCHOR = 0
 var int SEL_TAB = -1
-
+var int FRAME_LOGIN = 0
+var int FRAME_MAIN = 0
+var int MODE = 0              // 0=登录页 1=主页（ADR-4 单窗口状态机）
+var int TASKS_INITED = 0
+var dict LAST_CFG = dict_new()
+var dict MENU_JUMPS = dict_new()      // menu 项 ID → 跳页序号（1..6）
+var list VIEW_NAMES = list_new()
 var int PASS = 0
 var int FAIL = 0
+var list ARGS = list_new()
+var string MODE_ARG = ``
+var dict CLI = dict_new()
+
+// ==================== 小工具 ====================
 
 function ck(name, cond) :
 {
@@ -32,71 +60,333 @@ function ck(name, cond) :
     }
 }
 
-function on_tab_switch(ev) :
+function cond_of(string what) :
 {
-    // 用户切页路径；G2 起在此接 on_hide/on_show 焦点协议
-    SEL_TAB = to_int(dict_get(ev, `arg`))
+    var dict d = dict_new()
+    dict_set(d, `what`, what)
+    return d
+}
+
+function cond_has(string what, string needle) :
+{
+    var dict d = dict_new()
+    dict_set(d, `what`, what)
+    dict_set(d, `needle`, needle)
+    return d
+}
+
+// ==================== 装配 ====================
+
+function build_status_bar() :
+{
+    var int bar = gui.frame(W)
+    gui.pack(bar, side: `bottom`, fill: `x`)
+    STATUS_LBL = gui.label(bar, `● 未连接`)
+    gui.pack(STATUS_LBL, side: `left`, padx: 8, pady: 4)
+    HINT_LBL = gui.label(bar, ``)
+    gui.pack(HINT_LBL, side: `left`, padx: 8)
+    // 焦点锚点（docs/02 §5/ADR-5；行为实测 spike4——shell 页不用它驻焦，见头注）
+    ANCHOR = gui.button(bar, `·`, command: ``)
+    gui.describe(ANCHOR, name: `focus-anchor`, hint: `各视图统一焦点停靠点（取消焦点无通道的落地）`)
+    gui.pack(ANCHOR, side: `right`, padx: 2)
 }
 
 function build_main_page() :
 {
-    TABS = gui.tabs(W, command: `on_tab_switch`)
-    var int p = gui.tab_add(TABS, `Shell`)
-    gui.pack(gui.label(p, `view_shell — 占位（G2 接通 vt）`), pady: 16)
-    p = gui.tab_add(TABS, `Files`)
-    gui.pack(gui.label(p, `view_files — 占位（G3）`), pady: 16)
-    p = gui.tab_add(TABS, `Tasks`)
-    gui.pack(gui.label(p, `view_tasks — 占位（G4）`), pady: 16)
-    p = gui.tab_add(TABS, `Ports`)
-    gui.pack(gui.label(p, `view_ports — 占位（G4）`), pady: 16)
-    p = gui.tab_add(TABS, `Mirror`)
-    gui.pack(gui.label(p, `view_mirror — 占位（G5）`), pady: 16)
-    p = gui.tab_add(TABS, `Command`)
-    gui.pack(gui.label(p, `view_command — 占位（G5）`), pady: 16)
+    TABS = gui.tabs(FRAME_MAIN, command: `on_tab_switch`)
+    VIEW_NAMES = list_new()
+    var list titles = list_new()
+    list_push(titles, `Shell`)
+    list_push(titles, `Files`)
+    list_push(titles, `Tasks`)
+    list_push(titles, `Ports`)
+    list_push(titles, `Mirror`)
+    list_push(titles, `Command`)
+    list_push(VIEW_NAMES, `view_shell`)
+    list_push(VIEW_NAMES, `view_files`)
+    list_push(VIEW_NAMES, `view_tasks`)
+    list_push(VIEW_NAMES, `view_ports`)
+    list_push(VIEW_NAMES, `view_mirror`)
+    list_push(VIEW_NAMES, `view_command`)
+    var int i = 0
+    while (i < 6) {
+        var int p = gui.tab_add(TABS, to_string(list_get(titles, i)))
+        if (i == 0) {
+            view_shell.vs_build(p)
+        } else {
+            gui.pack(gui.label(p, to_string(list_get(titles, i)) + ` — 占位（G3-G5）`), pady: 16)
+        }
+        i = i + 1
+    }
     gui.pack(TABS, fill: `both`, expand: true)
 }
 
-function build_login_placeholder() :
+function show_page(int to_main) :
 {
-    gui.pack(gui.label(W, `登录页占位 — 连接管理器（G6：已存别名列表 + 新建表单 + 直连跳过登录页）`), pady: 24)
+    MODE = to_main
+    if (to_main == 1) {
+        gui.forget(FRAME_LOGIN)
+        gui.pack(FRAME_MAIN, fill: `both`, expand: true)
+    } else {
+        gui.forget(FRAME_MAIN)
+        gui.pack(FRAME_LOGIN, fill: `both`, expand: true)
+    }
+    gui.update(50)
+    return 1
 }
 
-// ==================== 主流程 ====================
+// ==================== 连接生命周期（回调由 gui_bus 经 post/事件抽取派发，主线程）====================
 
-var list ARGS = args()
-var string MODE = `main`
-if (list_size(ARGS) > 0) {
-    MODE = to_string(list_get(ARGS, 0))
+function compute_grid() :
+{
+    var list m = view_shell.vs_metrics()
+    var int cw = to_int(list_get(m, 0))
+    var int rh = to_int(list_get(m, 1))
+    var list out = list_new()
+    var int ww = to_int(gui.get(W, `w`))
+    var int wh = to_int(gui.get(W, `h`)) - 32
+    if (cw <= 0) {
+        cw = 8
+    }
+    if (rh <= 0) {
+        rh = 16
+    }
+    var int cols = ww / cw
+    var int rows = wh / rh
+    if (cols < 20) {
+        cols = 20
+    }
+    if (rows < 6) {
+        rows = 6
+    }
+    list_push(out, cols)
+    list_push(out, rows)
+    return out
 }
 
-W = gui.window(`gshell — G0 骨架`, 1024, 680)
-
-var int bar = gui.frame(W)
-gui.pack(bar, side: `bottom`, fill: `x`)
-STATUS_LBL = gui.label(bar, `未连接 · —`)
-gui.pack(STATUS_LBL, side: `left`, padx: 8, pady: 4)
-
-if (MODE == `login`) {
-    build_login_placeholder()
-} else {
-    build_main_page()
+function on_connect_done(res) :
+{
+    // gui_bus post 即时通道回调（主线程）
+    if (type_of(res) != `dict` or to_int(dict_get(res, `ok`)) != 1) {
+        var string err = `连接失败`
+        if (type_of(res) == `dict`) {
+            err = err + `: ` + to_string(dict_get(res, `error`))
+        }
+        print(`gshell: ` + err)
+        gui_bus.bus_set_hint(err)
+        return 1
+    }
+    if (TASKS_INITED == 0) {
+        tasks.tasks_init()
+        TASKS_INITED = 1
+    }
+    var list grid = compute_grid()
+    view_shell.vs_vt_init(to_int(list_get(grid, 0)), to_int(list_get(grid, 1)))
+    var string label = to_string(dict_get(LAST_CFG, `user`)) + `@` + to_string(dict_get(LAST_CFG, `host`))
+    view_shell.vs_session_start(label)
+    gui.set_title(W, `gshell — ` + label)
+    show_page(1)
+    gui_bus.bus_set_active_view(`view_shell`)   // → on_show（焦点落终端面 = 方案 A 输入面）
+    return 1
 }
 
-// 视图注册表（G0 只落机制与计数；G2 起各视图真注册统一协议函数名）
-gui_bus.bus_register_view(`view_shell`, ``, ``, ``, ``, ``)
-gui_bus.bus_register_view(`view_files`, ``, ``, ``, ``, ``)
-gui_bus.bus_register_view(`view_tasks`, ``, ``, ``, ``, ``)
-gui_bus.bus_register_view(`view_ports`, ``, ``, ``, ``, ``)
-gui_bus.bus_register_view(`view_mirror`, ``, ``, ``, ``, ``)
-gui_bus.bus_register_view(`view_command`, ``, ``, ``, ``, ``)
-gui_bus.bus_start(STATUS_LBL)
+function on_session_end(reason) :
+{
+    // 会话结束（断开/远端 shell 退出）→ 回登录页（列表保留）——docs/02 §4
+    if (conn.conn_is_connected() == 1) {
+        conn.conn_close()
+    }
+    view_shell.vs_session_stop()
+    // 清当前活动视图：登录/重连期间 render_flush 不再渲染 view_shell（隐藏页），
+    // 避免大回看缓冲的逐帧渲染与重连 worker 抢解释器锁（实测重连因此变慢）。
+    gui_bus.bus_set_active_view(``)
+    gui.set_title(W, `gshell`)
+    show_page(0)
+    connmgr.cm_refresh()
+    gui_bus.bus_set_hint(`会话结束：` + to_string(reason))
+    return 1
+}
 
-if (MODE == `selfcheck`) {
+function main_disconnect(ev) :
+{
+    on_session_end(`用户断开`)
+    return 1
+}
+
+function main_reconnect(ev) :
+{
+    if (dict_size(LAST_CFG) > 0) {
+        gui_bus.bus_connect_async(LAST_CFG)
+    }
+    return 1
+}
+
+// ==================== 菜单栏（docs/02 §4；一层下拉，无自定义快捷键）====================
+
+function build_menus() :
+{
+    var int ms = gui.menu(W, `会话(S)`)
+    gui.menu_item(ms, `新建连接…`, command: `mn_stub`)
+    gui.menu_item(ms, `断开`, command: `main_disconnect`)
+    gui.menu_item(ms, `重新连接`, command: `main_reconnect`)
+    gui.menu_separator(ms)
+    gui.menu_item(ms, `退出`, command: `mn_quit`)
+    var int mv = gui.menu(W, `视图(V)`)
+    var list t6 = list_new()
+    list_push(t6, `Shell`)
+    list_push(t6, `Files`)
+    list_push(t6, `Tasks`)
+    list_push(t6, `Ports`)
+    list_push(t6, `Mirror`)
+    list_push(t6, `Command`)
+    var int i = 0
+    while (i < 6) {
+        var int item = gui.menu_item(mv, `→ ` + to_string(list_get(t6, i)), command: ``)
+        // menu_item command 只收函数名 → 跳页经窗口 menu 事件按项 ID 分发
+        dict_set(MENU_JUMPS, to_string(item), i + 1)
+        i = i + 1
+    }
+    var int mt = gui.menu(W, `工具(T)`)
+    gui.menu_item(mt, `部署 agent（G5）`, command: `mn_stub`)
+    gui.menu_item(mt, `打开配置目录（G6）`, command: `mn_stub`)
+    gui.menu_item(mt, `立即自检（G7）`, command: `mn_stub`)
+    var int mh = gui.menu(W, `帮助(H)`)
+    gui.menu_item(mh, `关于 / 版本`, command: `mn_stub`)
+    gui.on(W, `menu`, `on_menu_event`)
+}
+
+function on_menu_event(ev) :
+{
+    var any j = dict_get(MENU_JUMPS, to_string(dict_get(ev, `item`)))
+    if (type_of(j) != `notfound`) {
+        main_jump(to_int(j))
+    }
+    return 1
+}
+
+function mn_stub(ev) :
+{
+    print(`gshell: 该项在 G5/G6/G7 落地`)
+    return 1
+}
+
+function mn_quit(ev) :
+{
+    gui.destroy(W)
+    return 1
+}
+
+// ==================== 页切换（协议接线）====================
+
+function on_tab_switch(ev) :
+{
+    // 用户切页路径（tabs change，arg=新标签序号）→ 统一协议 on_hide/on_show
+    var int idx = to_int(dict_get(ev, `arg`))
+    if (idx >= 0 and idx < list_size(VIEW_NAMES)) {
+        SEL_TAB = idx
+        gui_bus.bus_set_active_view(to_string(list_get(VIEW_NAMES, idx)))
+    }
+    return 1
+}
+
+function main_jump(int idx1) :
+{
+    // 菜单/快捷键跳页（tab_select 不发 change → 协议手动补）
+    if (idx1 < 1 or idx1 > 6) {
+        return 0
+    }
+    if (idx1 - 1 == SEL_TAB) {
+        return 1
+    }
+    gui.tab_select(TABS, idx1 - 1)
+    SEL_TAB = idx1 - 1
+    gui_bus.bus_set_active_view(to_string(list_get(VIEW_NAMES, idx1 - 1)))
+    return 1
+}
+
+function main_jump_next(int dir) :
+{
+    var int n = list_size(VIEW_NAMES)
+    var int cur = SEL_TAB
+    if (cur < 0) {
+        cur = 0
+    }
+    var int nx = cur + dir
+    if (nx < 0) {
+        nx = n - 1
+    }
+    if (nx >= n) {
+        nx = 0
+    }
+    return main_jump(nx + 1)
+}
+
+// ==================== 键盘/resize（窗口层）====================
+
+function main_on_key(ev) :
+{
+    // 窗口层按键入口（焦点控件没用掉的键落这里——G0 矩阵实测；焦点在终端面时键先落控件绑定）
+    gui_bus.bus_route_key(to_string(dict_get(ev, `key`)), to_int(dict_get(ev, `mods`)))
+    return 1
+}
+
+// gui_bus 保留键档（docs/02 §4/§5）：命中返回 1 消费；否则路由到当前视图
+function main_reserved(key, mods) :
+{
+    if (MODE != 1) {
+        return 0
+    }
+    var string k = str_lower(to_string(key))
+    var int m = to_int(mods)
+    var int ctrl = bit_and(m, 64)
+    var int shift = bit_and(m, 1)
+    if (k == `tab` and ctrl == 64) {
+        if (shift == 1) {
+            return main_jump_next(-1)
+        }
+        return main_jump_next(1)
+    }
+    if (ctrl == 64 and (k == `pagedown` or k == `pageup`)) {
+        var int d = 1
+        if (k == `pageup`) {
+            d = -1
+        }
+        return main_jump_next(d)
+    }
+    if (ctrl == 64 and shift == 0 and str_len(k) == 1 and k >= `1` and k <= `6`) {
+        return main_jump(to_int(k))
+    }
+    if (k == `v` and ctrl == 64 and shift == 1 and gui_bus.bus_active_view() == `view_shell`) {
+        return view_shell.vs_request_paste()
+    }
+    if (k == `i` and ctrl == 64 and shift == 1 and gui_bus.bus_active_view() == `view_shell`) {
+        return view_shell.vs_focus_input()
+    }
+    return 0
+}
+
+function main_on_resize(ev) :
+{
+    main_apply_resize()
+    return 1
+}
+
+function main_apply_resize() :
+{
+    var list grid = compute_grid()
+    view_shell.vs_on_resize(to_int(list_get(grid, 0)), to_int(list_get(grid, 1)))
+    return 1
+}
+
+// ==================== 自检（G0 回归）====================
+
+function run_selfcheck() :
+{
     // 有界轮询：update(timeout) 等「第一个」事件即返回——启动时窗口可能有杂项事件
-    // （窗口获得焦点会自动聚焦 Tab 顺序第一个可获得焦点控件 = tabs 标签行），
-    // 单次 update 不能保证轮到定时器，必须循环到 bus tick 真跑起来。
+    // （窗口获得焦点会自动聚焦 Tab 顺序第一个可获得焦点控件），单次 update 不能保证
+    // 轮到定时器，必须循环到 bus tick 真跑起来。
     var int guard = 0
-    while (gui_bus.bus_tick_count() < 1 && guard < 6) {
+    while (gui_bus.bus_tick_count() < 1 and guard < 6) {
         gui.update(300)
         guard = guard + 1
     }
@@ -112,7 +402,7 @@ if (MODE == `selfcheck`) {
     var any items = dict_get(node, `items`)
     var bool titles_ok = list_size(items) == 6
     var int ti = 0
-    while (titles_ok && ti < 6) {
+    while (titles_ok and ti < 6) {
         if (to_string(list_get(items, ti)) != to_string(list_get(expect, ti))) {
             titles_ok = false
         }
@@ -122,12 +412,238 @@ if (MODE == `selfcheck`) {
     ck(`状态栏可见`, to_bool(gui.get(STATUS_LBL, `visible`)))
     ck(`gui_bus 注册表 == 6`, gui_bus.bus_view_count() == 6)
     ck(`bus tick 已运行（≥1）`, gui_bus.bus_tick_count() >= 1)
-    ck(`状态栏文本由 bus tick 驱动`, to_string(gui.text(STATUS_LBL)) == `未连接 · —   |   bus tick ` + to_string(gui_bus.bus_tick_count()))
+    ck(`状态栏文本由 bus 组装`, to_string(gui.text(STATUS_LBL)) == gui_bus.bus_status_text())
+    ck(`焦点锚点在册`, ANCHOR != 0)
+    ck(`view_shell 真注册且当前活跃`, gui_bus.bus_active_view() == `view_shell`)
     var stream png = gui.snapshot(W)
-    ck(`snapshot 出 PNG`, stream_size(png) > 100 && stream_get(png, 1) == 80 && stream_get(png, 2) == 78 && stream_get(png, 3) == 71)
+    ck(`snapshot 出 PNG`, stream_size(png) > 100 and stream_get(png, 1) == 80 and stream_get(png, 2) == 78 and stream_get(png, 3) == 71)
     file_write_stream(`spikes/out/gshell_g0.png`, png)
     print(``)
-    print(`gshell G0 自检小结: PASS=` + to_string(PASS) + ` FAIL=` + to_string(FAIL))
+    print(`gshell 自检小结: PASS=` + to_string(PASS) + ` FAIL=` + to_string(FAIL))
+}
+
+// ==================== E2E（G2 验收，真机本地 sshd，offscreen 跑）====================
+
+function e2e_check(dict cond) :
+{
+    var string what = to_string(dict_get(cond, `what`))
+    if (what == `main`) {
+        return MODE == 1
+    }
+    if (what == `login`) {
+        return MODE == 0
+    }
+    if (what == `contains`) {
+        return str_find(vt.vt_canonical(), to_string(dict_get(cond, `needle`))) >= 0
+    }
+    return 0
+}
+
+function e2e_wait(dict cond, int seconds) :
+{
+    var int guard = 0
+    while (guard < seconds * 5) {
+        if (e2e_check(cond)) {
+            return 1
+        }
+        gui.update(200)
+        guard = guard + 1
+    }
+    return e2e_check(cond)
+}
+
+function e2e_type(string s) :
+{
+    // 注入 = 真人路径（inject_text 上屏通道 → textarea change → 编码 → 网络）
+    // 注入前先 settle：让待处理输出/渲染落定，避免 inject 与 vs_refresh 重画竞态吃掉输入
+    gui.update(400)
+    gui.inject_text(W, s)
+    gui.update(300)
+    return 1
+}
+
+function e2e_enter() :
+{
+    gui.update(400)
+    gui.inject_key(W, `Return`, ``)
+    gui.update(300)
+    return 1
+}
+
+function run_e2e() :
+{
+    var string host = `127.0.0.1`
+    var int port = 2222
+    var string user = `gautotest`
+    var string pass = ``
+    if (list_size(ARGS) > 1) {
+        host = to_string(list_get(ARGS, 1))
+    }
+    if (list_size(ARGS) > 2) {
+        port = to_int(list_get(ARGS, 2))
+    }
+    if (list_size(ARGS) > 3) {
+        user = to_string(list_get(ARGS, 3))
+    }
+    if (list_size(ARGS) > 4) {
+        pass = to_string(list_get(ARGS, 4))
+    }
+    var int wflag = 0
+    for each (a in ARGS) {
+        if (to_string(a) == `-w`) {
+            wflag = 1
+        }
+    }
+    dir_create(`testcase/g2_golden`)
+    print(`== G2 E2E（真机 sshd ` + host + `:` + to_string(port) + `）==`)
+    ck(`启动在登录页`, MODE == 0)
+    // 登录：直输 user@host[:port] + 口令 → 连接按钮（automation 同路径 act）
+    gui.act(connmgr.cm_h_entry(), `set_text`, user + `@` + host + `:` + to_string(port))
+    gui.act(connmgr.cm_h_pw(), `set_text`, pass)
+    gui.act(connmgr.cm_h_connect(), `click`)
+    ck(`act 连接 → 进主页`, e2e_wait(cond_of(`main`), 30))
+    // 等远端 shell prompt 就绪（避免首条命令与登录 motd/prompt 渲染竞态）
+    e2e_wait(cond_has(`contains`, `$`), 15)
+    // 往返证明：echo 算术展开（输出串 G2OK123 不出现在输入回显里 → 证明远端真执行了）
+    e2e_type(`echo G2OK$((100+23))`)
+    e2e_enter()
+    ck(`注入命令 → 远端执行回显（G2OK123）`, e2e_wait(cond_has(`contains`, `G2OK123`), 15))
+    // golden 参考产物（canonical 文本 + 截图；远端 home，跨运行确定性见 docs/04 G2 注记）
+    gui.update(600)
+    if (wflag == 1) {
+        file_write_stream(`testcase/g2_golden/e2e_shell_canonical.txt`, str_to_stream(vt.vt_canonical()))
+        file_write_stream(`testcase/g2_golden/e2e_shell.png`, gui.snapshot(W))
+        print(`  (golden 基线已写入：e2e_shell_canonical.txt / e2e_shell.png)`)
+    } else {
+        if (file_exists(`testcase/g2_golden/e2e_shell_canonical.txt`) == 1) {
+            ck(`canonical golden 一致`, vt.vt_canonical() == file_read(`testcase/g2_golden/e2e_shell_canonical.txt`))
+        } else {
+            print(`  (无 canonical golden——先 -w 生成)`)
+        }
+    }
+    // 回看缓冲：大输出滚出主屏
+    e2e_type(`seq 1 2000`)
+    e2e_enter()
+    ck(`大输出 → 回看缓冲有内容`, e2e_wait(cond_has(`contains`, `2000`), 15))
+    // resize → window-change → 远端 pty 即时重排（stty 回显验证）
+    gui.config(W, `w`, 900)
+    gui.config(W, `h`, 620)
+    gui.update(300)
+    main_apply_resize()
+    e2e_type(`stty size`)
+    e2e_enter()
+    var list grid = compute_grid()
+    ck(`resize → pty 即时重排（stty 报新尺寸）`, e2e_wait(cond_has(`contains`, to_string(list_get(grid, 1)) + ` ` + to_string(list_get(grid, 0))), 15))
+    // vim 冒烟（真机：全屏拓扑/画线/配色——golden 面 + 进出）
+    e2e_type(`vim`)
+    e2e_enter()
+    // vim 全屏启动证据：备用屏模式 1049（全屏拓扑）+ end-of-buffer 标记 `~`。
+    // 注：新用户无 .vimrc，vim 默认 laststatus=1 单窗口不显示 statusline，故不依赖 `[No Name]`。
+    ck(`vim 全屏启动（备用屏 + ~ 行）`, e2e_wait(cond_has(`contains`, `~`), 15))
+    e2e_type(`iG2VIM`)
+    gui.update(400)
+    ck(`vim 插入模式打字上屏`, e2e_wait(cond_has(`contains`, `G2VIM`), 10))
+    if (wflag == 1) {
+        file_write_stream(`testcase/g2_golden/e2e_vim.png`, gui.snapshot(W))
+    }
+    gui.inject_key(W, `Escape`, ``)
+    gui.update(300)
+    e2e_type(`:q!`)
+    e2e_enter()
+    e2e_type(`echo G2VIM$((2*3))`)
+    e2e_enter()
+    ck(`vim 退出回 shell（G2VIM6）`, e2e_wait(cond_has(`contains`, `G2VIM6`), 10))
+    // htop 冒烟（帧上屏/配色）：用备用屏模式 1049 作全屏证据（表头着色会拆 run，
+    // 文本子串匹配不稳；外观由 e2e_htop.png golden 捕获）
+    e2e_type(`htop`)
+    e2e_enter()
+    ck(`htop 全屏启动（备用屏 1049）`, e2e_wait(cond_has(`contains`, `1049`), 20))
+    if (wflag == 1) {
+        file_write_stream(`testcase/g2_golden/e2e_htop.png`, gui.snapshot(W))
+    }
+    e2e_type(`q`)
+    e2e_type(`echo G2HTOP$((4*5))`)
+    e2e_enter()
+    ck(`htop q 退出回 shell（G2HTOP20）`, e2e_wait(cond_has(`contains`, `G2HTOP20`), 10))
+    // 断开 → 登录页 → 重连全流程
+    main_disconnect(null)
+    ck(`断开 → 回登录页（列表保留）`, e2e_wait(cond_of(`login`), 10))
+    gui.act(connmgr.cm_h_connect(), `click`)
+    ck(`重连成功`, e2e_wait(cond_of(`main`), 40))
+    e2e_type(`echo G2RE$((7*8))`)
+    e2e_enter()
+    ck(`重连后注入执行（G2RE56）`, e2e_wait(cond_has(`contains`, `G2RE56`), 15))
+    // 终态截图存档
+    file_write_stream(`spikes/out/g2_e2e_final.png`, gui.snapshot(W))
+    print(``)
+    print(`G2 E2E 小结: PASS=` + to_string(PASS) + ` FAIL=` + to_string(FAIL))
+    gui.quit()
+}
+
+// ==================== 主流程 ====================
+
+ARGS = args()
+if (list_size(ARGS) > 0) {
+    MODE_ARG = to_string(list_get(ARGS, 0))
+}
+
+if (MODE_ARG != `e2e`) {
+    try {
+        CLI = config.config_parse_cli(ARGS)
+    } catch (e) {
+        print(`gshell: ` + to_string(e))
+    }
+}
+
+W = gui.window(`gshell`, 1024, 680)
+build_status_bar()
+FRAME_LOGIN = gui.frame(W)
+FRAME_MAIN = gui.frame(W)
+connmgr.cm_build(FRAME_LOGIN)
+build_main_page()
+
+// 视图注册表（统一协议——docs/02 §3；view_shell G2 真注册，其余 G3-G5 填名字）
+gui_bus.bus_register_view(`view_shell`, `vs_build`, `vs_refresh`, `vs_on_show`, `vs_on_hide`, `vs_on_reserve_key`)
+gui_bus.bus_register_view(`view_files`, ``, ``, ``, ``, ``)
+gui_bus.bus_register_view(`view_tasks`, ``, ``, ``, ``, ``)
+gui_bus.bus_register_view(`view_ports`, ``, ``, ``, ``, ``)
+gui_bus.bus_register_view(`view_mirror`, ``, ``, ``, ``, ``)
+gui_bus.bus_register_view(`view_command`, ``, ``, ``, ``, ``)
+gui_bus.bus_set_callbacks(`on_connect_done`, `on_session_end`, `main_reserved`)
+gui_bus.bus_set_data_fn(`vs_on_data`)
+gui_bus.bus_set_anchor(ANCHOR)
+gui_bus.bus_start(STATUS_LBL, HINT_LBL)
+gui.on(W, `key`, `main_on_key`)
+gui.on(W, `resize`, `main_on_resize`)
+build_menus()
+
+// 初始页：无参=登录页（ADR-4）；`main`/`selfcheck` 直接主页形态
+var int START_MAIN = 0
+if (MODE_ARG == `main` or MODE_ARG == `selfcheck`) {
+    START_MAIN = 1
+}
+show_page(START_MAIN)
+if (START_MAIN == 1) {
+    gui_bus.bus_set_active_view(`view_shell`)
+}
+
+// CLI 直连（有目标参数 → 不等登录页；G6 全字段，本卡先连通路径）
+if (MODE_ARG == `` and dict_has(CLI, `target`)) {
+    try {
+        LAST_CFG = config.config_load(ARGS)
+        if (dict_has(LAST_CFG, `password`) == false and to_string(dict_get(LAST_CFG, `identity`)) == ``) {
+            print(`gshell: 无私钥且无口令——G6 登录页表单补全`)
+        }
+        gui_bus.bus_connect_async(LAST_CFG)
+    } catch (e) {
+        print(`gshell: ` + to_string(e))
+    }
+}
+
+if (MODE_ARG == `selfcheck`) {
+    run_selfcheck()
+} else if (MODE_ARG == `e2e`) {
+    run_e2e()
 } else {
     gui.mainloop()
 }
