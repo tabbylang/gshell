@@ -1,9 +1,17 @@
-// connmgr.tb — 登录/连接管理器页（docs/03 §7；G2 交付功能子集，新建表单/删除完整态 = G6）
+// connmgr.tb — 登录/连接管理器页（docs/03 §7，G6 全功能）
 //
-// 主窗口状态机的登录态：已存别名 listbox（config servers）+ 直输 user@host[:port] 输入框 +
-// 口令框 + 工具条（连接/新建/删除）。双击/回车/按钮 = 连接（经 gui_bus 即时通道异步建连，
-// 完成回调由 main 处理：进主页）。连接成功 → main 切主页；断开 → 回本页（列表保留）。
-// 新建表单/删除的页内多态（browse/input/confirm 三态）与落盘表单 = G6；本卡先做可用连接路径。
+// 主窗口状态机的登录态，功能面 = Shell connmgr 的 GUI 对拷：
+//   别名 listbox（config servers，行 = `name → user@host:port [key]/[pw]` 文本拼接 N4）
+//   双击/回车即连；直输 user@host[:port] + 口令框；工具条 连接/新建/编辑/复制/删除。
+//   新建/编辑/复制 = 页内表单态（七字段：名字/IP主机/端口/账号/密码/私钥/私钥口令——
+//   名字留空则用 IP，编辑改名 = 存新删旧，复制 = 预填除名字外全部字段，Shell 同语义）；
+//   删除 = 页内 confirm 态（G4 裁决：真按钮，automation 同路径，不用 gui.dialog）。
+//   私钥「浏览…」经 gui_bus 串行队列发起原生文件对话框（N5 注入模式可测）。
+// 口令补全待决态（Shell prompt_password 的 GUI 等价）：所选连接无私钥文件且无已存口令 →
+//   不直接连接，预填直输框 + 聚焦口令框；用户输入口令点「连接」后以 待决 cfg + 口令 建连
+//   （保留别名的全部字段——alias/identity/--config 派生项）。CLI 直连同规则（main_cli_start）。
+// 连接成功 → main 切主页；断开 → 回本页（列表保留，待决态清空）。
+// 落盘 = config 快照（config_save_server/config_delete_server，~/.myssh/config.json 或 --config 路径）。
 
 use gui
 use gui_bus
@@ -18,38 +26,226 @@ var int BTN_CONNECT = 0
 var string CFG_PATH = ``
 var int BUILT = 0
 
+// 三态面板（browse/form/confirm——docs/02 §6 页内态纪律）
+var int PANEL = 0
+var int BROWSEF = 0
+var int FORMF = 0
+var int CONFIRMF = 0
+var string VIEW = `browse`
+var string FORM_MODE = `new`       // new | edit | copy
+var string EDIT_ORIG = ``          // edit 态原名（改名 = 存新删旧）
+var string SEL_NAME = ``           // 列表当前选中别名
+var string DEL_NAME = ``           // confirm 态待删别名
+var int BTN_NEW = 0
+var int BTN_EDIT = 0
+var int BTN_COPY = 0
+var int BTN_DEL = 0
+var int BTN_RELOAD = 0
+
+// 表单控件（七字段，Shell CM_F_* 同构）
+var int FORM_TTL = 0
+var int F_NAME = 0
+var int F_HOST = 0
+var int F_PORT = 0
+var int F_USER = 0
+var int F_PASS = 0
+var int F_KEY = 0
+var int F_KEYPASS = 0
+var int BTN_BROWSE_KEY = 0
+var int BTN_FORM_SAVE = 0
+var int BTN_FORM_CANCEL = 0
+var int FORM_ERR = 0
+var int CONFIRM_LBL = 0
+var int BTN_DEL_YES = 0
+var int BTN_DEL_NO = 0
+
+// 口令补全待决态（cm_request_pending 置；连接发起/直输编辑/列表换选/刷新时清）
+var dict PENDING_CFG = dict_new()
+
+// ==================== 装配 ====================
+
 function cm_build(frame) :
 {
     FRAME = frame
     if (BUILT == 1) {
         return FRAME
     }
-    CFG_PATH = config.config_default_path()
+    if (CFG_PATH == ``) {
+        CFG_PATH = config.config_default_path()
+    }
     gui.pack(gui.label(FRAME, `gshell — 连接`), pady: 12)
-    var list items0 = list_new()
-    LIST = gui.listbox(FRAME, items: items0, height: 10, selectmode: `single`, on_submit: `cm_pick`)
-    gui.describe(LIST, name: `saved connections`, hint: `双击连接（已存别名，来自 config）`)
-    gui.pack(LIST, fill: `x`, padx: 16, pady: 4)
-    var int row1 = gui.frame(FRAME)
-    gui.pack(row1, fill: `x`, padx: 16, pady: 4)
-    ENTRY = gui.entry(row1, text: ``, width: 34, placeholder: `user@host[:port]`, command: `cm_connect`)
+    // 常驻消息行（三态下都可见——Shell msg 行同位）；pack 固定件先于弹性件（G3 纪律）
+    STATUS = gui.label(FRAME, `双击连接 · 新建/编辑/复制/删除走工具条`)
+    gui.describe(STATUS, name: `login msg`)
+    gui.pack(STATUS, side: `bottom`, pady: 6)
+    PANEL = gui.frame(FRAME)
+    gui.pack(PANEL, side: `bottom`, fill: `x`, padx: 16, pady: 4)
+    LIST = gui.listbox(FRAME, items: list_new(), height: 12, selectmode: `single`, on_submit: `cm_pick`)
+    gui.describe(LIST, name: `saved connections`, hint: `已存别名（config servers）；双击连接`)
+    gui.on(LIST, `change`, `cm_on_list_change`)
+    gui.pack(LIST, fill: `both`, expand: true, padx: 16, pady: 4)
+    cm_build_browse()
+    cm_build_form()
+    cm_build_confirm()
+    BUILT = 1
+    cm_show_panel(`browse`)
+    cm_refresh()
+    return FRAME
+}
+
+function cm_build_browse() :
+{
+    BROWSEF = gui.frame(PANEL)
+    var int row1 = gui.frame(BROWSEF)
+    gui.pack(row1, side: `top`, fill: `x`, pady: 2)
+    ENTRY = gui.entry(row1, text: ``, width: 34, placeholder: `user@host[:port]`, command: `cm_connect`, on_change: `cm_on_entry_change`)
     gui.describe(ENTRY, name: `login-direct`, hint: `直输目标（回车连接）`)
     gui.pack(ENTRY, side: `left`)
     PW = gui.entry(row1, text: ``, width: 22, placeholder: `口令`, password: true, command: `cm_connect`)
     gui.describe(PW, name: `login-password`, hint: `口令（无私钥时）`)
     gui.pack(PW, side: `left`, padx: 8)
-    var int row2 = gui.frame(FRAME)
-    gui.pack(row2, fill: `x`, padx: 16, pady: 4)
-    BTN_CONNECT = gui.button(row2, `连接`, command: `cm_connect`)
+    BTN_CONNECT = gui.button(row1, `连接`, command: `cm_connect`)
     gui.describe(BTN_CONNECT, name: `connect`)
     gui.pack(BTN_CONNECT, side: `left`)
-    gui.pack(gui.button(row2, `新建`, command: `cm_stub`), side: `left`, padx: 8)
-    gui.pack(gui.button(row2, `删除`, command: `cm_stub`), side: `left`)
-    STATUS = gui.label(FRAME, `（新建表单/删除落盘 = G6）`)
-    gui.pack(STATUS, pady: 8)
-    BUILT = 1
-    cm_refresh()
-    return FRAME
+    var int row2 = gui.frame(BROWSEF)
+    gui.pack(row2, side: `top`, fill: `x`, pady: 2)
+    BTN_NEW = gui.button(row2, `新建`, command: `cm_open_new`)
+    gui.describe(BTN_NEW, name: `login new`, hint: `页内表单：名字/主机/端口/账号/密码/私钥/私钥口令`)
+    gui.pack(BTN_NEW, side: `left`)
+    BTN_EDIT = gui.button(row2, `编辑`, command: `cm_open_edit`)
+    gui.describe(BTN_EDIT, name: `login edit`, hint: `编辑所选别名（改名 = 存新删旧）`)
+    gui.pack(BTN_EDIT, side: `left`, padx: 8)
+    BTN_COPY = gui.button(row2, `复制`, command: `cm_open_copy`)
+    gui.describe(BTN_COPY, name: `login copy`, hint: `以所选别名为模板新建`)
+    gui.pack(BTN_COPY, side: `left`)
+    BTN_DEL = gui.button(row2, `删除`, command: `cm_open_delete`)
+    gui.describe(BTN_DEL, name: `login delete`, hint: `删除所选别名（页内确认）`)
+    gui.pack(BTN_DEL, side: `left`, padx: 8)
+    BTN_RELOAD = gui.button(row2, `刷新`, command: `cm_reload_click`)
+    gui.describe(BTN_RELOAD, name: `login reload`)
+    gui.pack(BTN_RELOAD, side: `left`)
+    return 1
+}
+
+function cm_build_form() :
+{
+    FORMF = gui.frame(PANEL)
+    FORM_TTL = gui.label(FORMF, `新增连接`)
+    gui.describe(FORM_TTL, name: `conn form title`)
+    gui.pack(FORM_TTL, side: `top`, pady: 2)
+    var int r1 = gui.frame(FORMF)
+    gui.pack(r1, side: `top`, fill: `x`, pady: 2)
+    gui.pack(gui.label(r1, `名字：`), side: `left`)
+    F_NAME = gui.entry(r1, text: ``, width: 20, placeholder: `留空 = 用主机`, command: `cm_form_save`)
+    gui.describe(F_NAME, name: `conn form name`)
+    gui.pack(F_NAME, side: `left`, padx: 4)
+    gui.pack(gui.label(r1, `IP/主机：`), side: `left`)
+    F_HOST = gui.entry(r1, text: ``, width: 24, placeholder: `192.168.1.10`, command: `cm_form_save`)
+    gui.describe(F_HOST, name: `conn form host`)
+    gui.pack(F_HOST, side: `left`, padx: 4)
+    gui.pack(gui.label(r1, `端口：`), side: `left`)
+    F_PORT = gui.entry(r1, text: `22`, width: 7, command: `cm_form_save`)
+    gui.describe(F_PORT, name: `conn form port`)
+    gui.pack(F_PORT, side: `left`, padx: 4)
+    var int r2 = gui.frame(FORMF)
+    gui.pack(r2, side: `top`, fill: `x`, pady: 2)
+    gui.pack(gui.label(r2, `账号：`), side: `left`)
+    F_USER = gui.entry(r2, text: ``, width: 18, placeholder: `留空 = 当前用户`, command: `cm_form_save`)
+    gui.describe(F_USER, name: `conn form user`)
+    gui.pack(F_USER, side: `left`, padx: 4)
+    gui.pack(gui.label(r2, `密码：`), side: `left`)
+    F_PASS = gui.entry(r2, text: ``, width: 18, password: true, command: `cm_form_save`)
+    gui.describe(F_PASS, name: `conn form password`, hint: `明文保存（Shell 同规则）`)
+    gui.pack(F_PASS, side: `left`, padx: 4)
+    var int r3 = gui.frame(FORMF)
+    gui.pack(r3, side: `top`, fill: `x`, pady: 2)
+    gui.pack(gui.label(r3, `私钥：`), side: `left`)
+    F_KEY = gui.entry(r3, text: ``, width: 34, placeholder: `路径（填写即用密钥登录）`, command: `cm_form_save`)
+    gui.describe(F_KEY, name: `conn form identity`)
+    gui.pack(F_KEY, side: `left`, padx: 4)
+    BTN_BROWSE_KEY = gui.button(r3, `浏览…`, command: `cm_key_browse`)
+    gui.describe(BTN_BROWSE_KEY, name: `conn form identity browse`, hint: `原生文件对话框（经 gui_bus 串行队列）`)
+    gui.pack(BTN_BROWSE_KEY, side: `left`)
+    var int r4 = gui.frame(FORMF)
+    gui.pack(r4, side: `top`, fill: `x`, pady: 2)
+    gui.pack(gui.label(r4, `私钥口令：`), side: `left`)
+    F_KEYPASS = gui.entry(r4, text: ``, width: 18, password: true, command: `cm_form_save`)
+    gui.describe(F_KEYPASS, name: `conn form passphrase`, hint: `仅加密私钥需要`)
+    gui.pack(F_KEYPASS, side: `left`, padx: 4)
+    var int r5 = gui.frame(FORMF)
+    gui.pack(r5, side: `top`, fill: `x`, pady: 2)
+    BTN_FORM_SAVE = gui.button(r5, `保存`, command: `cm_form_save`)
+    gui.describe(BTN_FORM_SAVE, name: `conn form save`)
+    gui.pack(BTN_FORM_SAVE, side: `left`)
+    BTN_FORM_CANCEL = gui.button(r5, `取消`, command: `cm_form_cancel`)
+    gui.describe(BTN_FORM_CANCEL, name: `conn form cancel`)
+    gui.pack(BTN_FORM_CANCEL, side: `left`, padx: 8)
+    FORM_ERR = gui.label(r5, ``)
+    gui.describe(FORM_ERR, name: `conn form error`)
+    gui.pack(FORM_ERR, side: `left`)
+    return 1
+}
+
+function cm_build_confirm() :
+{
+    CONFIRMF = gui.frame(PANEL)
+    CONFIRM_LBL = gui.label(CONFIRMF, ``)
+    gui.describe(CONFIRM_LBL, name: `conn del text`)
+    gui.pack(CONFIRM_LBL, side: `left`, pady: 2)
+    BTN_DEL_YES = gui.button(CONFIRMF, `确认删除`, command: `cm_del_yes`)
+    gui.describe(BTN_DEL_YES, name: `conn del confirm`)
+    gui.pack(BTN_DEL_YES, side: `left`, padx: 8)
+    BTN_DEL_NO = gui.button(CONFIRMF, `取消`, command: `cm_del_no`)
+    gui.describe(BTN_DEL_NO, name: `conn del cancel`)
+    gui.pack(BTN_DEL_NO, side: `left`)
+    return 1
+}
+
+function cm_show_panel(string which) :
+{
+    gui.forget(BROWSEF)
+    gui.forget(FORMF)
+    gui.forget(CONFIRMF)
+    VIEW = which
+    if (which == `form`) {
+        gui.pack(FORMF, side: `top`, fill: `x`)
+        return 1
+    }
+    if (which == `confirm`) {
+        gui.pack(CONFIRMF, side: `top`, fill: `x`)
+        return 1
+    }
+    gui.pack(BROWSEF, side: `top`, fill: `x`)
+    return 1
+}
+
+// ==================== 数据面（config 快照读写）====================
+
+function cm_set_cfg_path(p) :
+{
+    CFG_PATH = config.config_expand(to_string(p))
+    if (BUILT == 1) {
+        cm_refresh()
+    }
+    return 1
+}
+
+function cm_cfg_path() :
+{
+    return CFG_PATH
+}
+
+function cm_row_of(e) :
+{
+    var dict ed = e
+    var string line = to_string(dict_get(ed, `name`)) + `  →  ` + to_string(dict_get(ed, `user`)) + `@` + to_string(dict_get(ed, `host`)) + `:` + to_string(dict_get(ed, `port`))
+    if (to_int(dict_get(ed, `has_key`)) == 1) {
+        line = line + `  [key]`
+    }
+    if (to_int(dict_get(ed, `has_pw`)) == 1) {
+        line = line + `  [pw]`
+    }
+    return line
 }
 
 function cm_refresh() :
@@ -57,23 +253,68 @@ function cm_refresh() :
     if (BUILT == 0) {
         return 0
     }
+    dict_clear(PENDING_CFG)
     var list names = list_new()
     for each (e in config.config_servers_list(CFG_PATH)) {
-        var dict ed = e
-        var string line = to_string(dict_get(ed, `name`)) + `  →  ` + to_string(dict_get(ed, `user`)) + `@` + to_string(dict_get(ed, `host`)) + `:` + to_string(dict_get(ed, `port`))
-        if (to_int(dict_get(ed, `has_key`)) == 1) {
-            line = line + `  [key]`
-        }
-        if (to_int(dict_get(ed, `has_pw`)) == 1) {
-            line = line + `  [pw]`
-        }
-        list_push(names, line)
+        list_push(names, cm_row_of(e))
     }
     gui.listbox_set(LIST, names)
+    // 选择按名字恢复（列表重建后行号可能变化）
+    SEL_NAME = ``
     return 1
 }
 
-// 测试/装配用句柄（进程内 tree/act 也可按 describe 名找）
+function cm_reload_click(ev) :
+{
+    cm_refresh()
+    cm_msg(`已刷新（` + to_string(gui.listbox_count(LIST)) + ` 条）`)
+    return 1
+}
+
+// cm_row_name：行文本 → 别名（`  →  ` 前段；行格式由 cm_row_of 锁定）
+function cm_row_name(int rowno) :
+{
+    var any item = gui.listbox_get(LIST, rowno)
+    if (type_of(item) == `notfound`) {
+        return ``
+    }
+    var string s = to_string(item)
+    var int sp = str_find(s, `  →  `)
+    if (sp < 0) {
+        return ``
+    }
+    return str_sub(s, 0, sp)
+}
+
+// cm_load_entry：别名 → config.json 原始条目（含 password/key_passphrase 明文，编辑/复制用）；
+// 缺条目 → notfound（dict_get 语义）
+function cm_load_entry(string name) :
+{
+    var dict root = config.config_read_root(CFG_PATH)
+    var dict servers = config.config_root_servers(root)
+    return dict_get(servers, name)
+}
+
+// ==================== 消息 / 状态 ====================
+
+function cm_msg(string s) :
+{
+    if (STATUS != 0) {
+        gui.set_text(STATUS, s)
+    }
+    return 1
+}
+
+function cm_form_err(string s) :
+{
+    if (FORM_ERR != 0) {
+        gui.set_text(FORM_ERR, s)
+    }
+    return 1
+}
+
+// ==================== 测试/装配用句柄与状态 ====================
+
 function cm_h_entry() :
 {
     return ENTRY
@@ -89,86 +330,264 @@ function cm_h_connect() :
     return BTN_CONNECT
 }
 
-// 列表双击/回车 → 连已存别名
+function cm_h_list() :
+{
+    return LIST
+}
+
+function cm_h_msg() :
+{
+    return STATUS
+}
+
+function cm_h_new() :
+{
+    return BTN_NEW
+}
+
+function cm_h_edit() :
+{
+    return BTN_EDIT
+}
+
+function cm_h_copy() :
+{
+    return BTN_COPY
+}
+
+function cm_h_del() :
+{
+    return BTN_DEL
+}
+
+function cm_h_form_ttl() :
+{
+    return FORM_TTL
+}
+
+function cm_h_form_name() :
+{
+    return F_NAME
+}
+
+function cm_h_form_host() :
+{
+    return F_HOST
+}
+
+function cm_h_form_port() :
+{
+    return F_PORT
+}
+
+function cm_h_form_user() :
+{
+    return F_USER
+}
+
+function cm_h_form_pass() :
+{
+    return F_PASS
+}
+
+function cm_h_form_key() :
+{
+    return F_KEY
+}
+
+function cm_h_form_keypass() :
+{
+    return F_KEYPASS
+}
+
+function cm_h_form_browse() :
+{
+    return BTN_BROWSE_KEY
+}
+
+function cm_h_form_save() :
+{
+    return BTN_FORM_SAVE
+}
+
+function cm_h_form_cancel() :
+{
+    return BTN_FORM_CANCEL
+}
+
+function cm_h_form_err() :
+{
+    return FORM_ERR
+}
+
+function cm_h_confirm_lbl() :
+{
+    return CONFIRM_LBL
+}
+
+function cm_h_del_yes() :
+{
+    return BTN_DEL_YES
+}
+
+function cm_h_del_no() :
+{
+    return BTN_DEL_NO
+}
+
+function cm_state_get() :
+{
+    return VIEW
+}
+
+function cm_form_mode_get() :
+{
+    return FORM_MODE
+}
+
+function cm_has_pending() :
+{
+    return dict_size(PENDING_CFG) > 0
+}
+
+// ==================== 连接路径 ====================
+
+function cm_on_list_change(ev) :
+{
+    var int rowno = to_int(dict_get(ev, `arg`))
+    SEL_NAME = cm_row_name(rowno)
+    dict_clear(PENDING_CFG)
+    return 1
+}
+
+// 直输框被用户编辑 → 放弃待决 cfg（用户改走直输目标）
+function cm_on_entry_change(ev) :
+{
+    dict_clear(PENDING_CFG)
+    return 1
+}
+
+// 列表双击/回车 → 连已存别名（无私钥文件且无口令 → 口令补全待决态，Shell prompt 等价）
 function cm_pick(ev) :
 {
     var int rowno = to_int(dict_get(ev, `arg`))
-    var int n = to_int(gui.listbox_count(LIST))
-    if (rowno < 0 or rowno >= n) {
+    var string name = cm_row_name(rowno)
+    if (name == ``) {
         return 0
     }
-    var string item = to_string(gui.listbox_get(LIST, rowno))
-    var int sp = str_find(item, `  →  `)
-    if (sp < 0) {
-        return 0
-    }
-    var string name = str_sub(item, 0, sp)
+    SEL_NAME = name
     var any cfg = null
     try {
         cfg = config.config_load_named(CFG_PATH, name)
     } catch (e) {
-        gui.set_text(STATUS, to_string(e))
+        cm_msg(to_string(e))
         return 0
     }
-    cm_do_connect(cfg)
-    return 1
+    if (type_of(cfg) != `dict`) {
+        return 0
+    }
+    if (file_exists(to_string(dict_get(cfg, `identity`))) == 0 and dict_has(cfg, `password`) == false) {
+        cm_request_pending(cfg)
+        return 1
+    }
+    return cm_do_connect(cfg)
 }
 
-// 连接按钮/输入框回车：优先直输目标（user@host[:port] + 口令框），否则按选中别名
+// 连接按钮/输入框回车：待决 cfg 优先（口令补全）→ 直输目标 → 选中别名
 function cm_connect(ev) :
 {
-    var string target = gui.text(ENTRY)
-    if (str_len(target) > 0) {
-        var dict cfg = dict_new()
-        var string user = ``
-        var int port = 22
-        var string host = target
-        var int at = str_find(host, `@`)
-        if (at >= 0) {
-            user = str_sub(host, 0, at)
-            host = str_sub(host, at + 1, str_len(host) - at - 1)
-        }
-        var int colon = str_find(host, `:`)
-        if (colon >= 0) {
-            port = to_int(str_sub(host, colon + 1, str_len(host) - colon - 1))
-            host = str_sub(host, 0, colon)
-        }
-        if (str_len(host) == 0) {
+    if (dict_size(PENDING_CFG) > 0) {
+        var string pwp = gui.text(PW)
+        if (str_len(pwp) == 0) {
+            cm_msg(`请输入口令后再连接`)
             return 0
         }
-        dict_set(cfg, `host`, host)
-        dict_set(cfg, `user`, user)
-        dict_set(cfg, `port`, port)
+        var dict cfgp = cm_copy_dict(PENDING_CFG)
+        dict_set(cfgp, `password`, pwp)
+        dict_clear(PENDING_CFG)
+        return cm_do_connect(cfgp)
+    }
+    var string target = gui.text(ENTRY)
+    if (str_len(target) > 0) {
+        var dict cfg = cm_parse_target(target)
+        if (dict_size(cfg) == 0) {
+            return 0
+        }
         var string pw = gui.text(PW)
         if (str_len(pw) > 0) {
             dict_set(cfg, `password`, pw)
         }
-        cm_do_connect(cfg)
-        return 1
+        return cm_do_connect(cfg)
     }
     var int sel = to_int(gui.get_value(LIST))
     if (sel >= 0) {
-        cm_pick_row(sel)
+        var any ev2 = dict_new()
+        dict_set(ev2, `arg`, sel)
+        return cm_pick(ev2)
     }
     return 1
 }
 
-function cm_pick_row(int rowno) :
+// cm_parse_target：`user@host[:port]` → cfg dict{host,user,port}；host 空 → 空 dict
+function cm_parse_target(string target) :
 {
-    var string item = to_string(gui.listbox_get(LIST, rowno))
-    var int sp = str_find(item, `  →  `)
-    if (sp < 0) {
+    var dict cfg = dict_new()
+    var string user = ``
+    var int port = 22
+    var string host = target
+    var int at = str_find(host, `@`)
+    if (at >= 0) {
+        user = str_sub(host, 0, at)
+        host = str_sub(host, at + 1, str_len(host) - at - 1)
+    }
+    var int colon = str_find(host, `:`)
+    if (colon >= 0) {
+        port = to_int(str_sub(host, colon + 1, str_len(host) - colon - 1))
+        host = str_sub(host, 0, colon)
+    }
+    if (str_len(host) == 0) {
+        return cfg
+    }
+    dict_set(cfg, `host`, host)
+    dict_set(cfg, `user`, user)
+    dict_set(cfg, `port`, port)
+    return cfg
+}
+
+// cm_request_pending：口令补全待决态（main CLI 直连缺口令路径同源调用）——
+// 预填直输框（程序 set_text 不触发 change，不会自清）+ 清口令框 + 聚焦口令框。
+function cm_request_pending(cfg) :
+{
+    dict_clear(PENDING_CFG)
+    if (type_of(cfg) != `dict`) {
         return 0
     }
-    var any cfg = null
+    PENDING_CFG = cm_copy_dict(cfg)
+    if (VIEW != `browse`) {
+        cm_show_panel(`browse`)
+    }
+    gui.set_text(ENTRY, to_string(dict_get(cfg, `user`)) + `@` + to_string(dict_get(cfg, `host`)) + `:` + to_string(dict_get(cfg, `port`)))
+    gui.set_text(PW, ``)
+    cm_msg(`该连接无私钥/口令——输入口令后点「连接」`)
     try {
-        cfg = config.config_load_named(CFG_PATH, str_sub(item, 0, sp))
+        gui.focus(PW)
     } catch (e) {
-        gui.set_text(STATUS, to_string(e))
-        return 0
+        // 聚焦失败不致命（控件不可见等）
     }
-    cm_do_connect(cfg)
     return 1
+}
+
+function cm_copy_dict(dict src) :
+{
+    var dict out = dict_new()
+    var list klist = str_split(dict_keys(src), `,`)
+    var int i = 0
+    while (i < list_size(klist)) {
+        var string k = to_string(list_get(klist, i))
+        dict_set(out, k, dict_get(src, k))
+        i = i + 1
+    }
+    return out
 }
 
 function cm_do_connect(any cfg) :
@@ -177,13 +596,236 @@ function cm_do_connect(any cfg) :
         return 0
     }
     if (gui_bus.bus_connect_async(cfg) == 0) {
-        gui.set_text(STATUS, `已有连接在建立中`)
+        cm_msg(`已有连接在建立中`)
+        return 0
+    }
+    cm_msg(`正在连接 ` + to_string(dict_get(cfg, `user`)) + `@` + to_string(dict_get(cfg, `host`)) + `:` + to_string(dict_get(cfg, `port`)) + ` …`)
+    return 1
+}
+
+// ==================== 表单（新建/编辑/复制，Shell cm_open_form/edit/copy 对拷）====================
+
+function cm_form_clear() :
+{
+    gui.set_text(F_NAME, ``)
+    gui.set_text(F_HOST, ``)
+    gui.set_text(F_PORT, `22`)
+    gui.set_text(F_USER, ``)
+    gui.set_text(F_PASS, ``)
+    gui.set_text(F_KEY, ``)
+    gui.set_text(F_KEYPASS, ``)
+    cm_form_err(``)
+    return 1
+}
+
+// cm_form_fill_entry：原始条目 → 表单字段（名字由调用方决定；password/key_passphrase 明文预填）
+function cm_form_fill_entry(entry) :
+{
+    if (dict_has(entry, `host`)) {
+        gui.set_text(F_HOST, to_string(dict_get(entry, `host`)))
+    }
+    if (dict_has(entry, `port`)) {
+        gui.set_text(F_PORT, to_string(dict_get(entry, `port`)))
+    }
+    if (dict_has(entry, `user`)) {
+        gui.set_text(F_USER, to_string(dict_get(entry, `user`)))
+    }
+    if (dict_has(entry, `password`)) {
+        gui.set_text(F_PASS, to_string(dict_get(entry, `password`)))
+    }
+    if (dict_has(entry, `identity`)) {
+        gui.set_text(F_KEY, to_string(dict_get(entry, `identity`)))
+    }
+    if (dict_has(entry, `key_passphrase`)) {
+        gui.set_text(F_KEYPASS, to_string(dict_get(entry, `key_passphrase`)))
     }
     return 1
 }
 
-function cm_stub(ev) :
+function cm_open_new(ev) :
 {
-    gui.set_text(STATUS, `新建/删除表单 = G6（本卡先做连接路径）`)
+    FORM_MODE = `new`
+    EDIT_ORIG = ``
+    cm_form_clear()
+    gui.set_text(FORM_TTL, `新增连接（名字留空则用 IP；填私钥路径即用密钥登录；密码/口令明文保存）`)
+    cm_show_panel(`form`)
+    gui.focus(F_HOST)
+    return 1
+}
+
+function cm_open_edit(ev) :
+{
+    if (SEL_NAME == ``) {
+        cm_msg(`无连接可编辑（先在列表选择）`)
+        return 0
+    }
+    var any entry = cm_load_entry(SEL_NAME)
+    if (type_of(entry) != `dict`) {
+        cm_msg(`无法读取连接 ` + SEL_NAME)
+        return 0
+    }
+    FORM_MODE = `edit`
+    EDIT_ORIG = SEL_NAME
+    cm_form_clear()
+    cm_form_fill_entry(entry)
+    gui.set_text(F_NAME, SEL_NAME)
+    gui.set_text(FORM_TTL, `编辑连接 ` + SEL_NAME + `（改名 = 存新删旧）`)
+    cm_show_panel(`form`)
+    gui.focus(F_NAME)
+    return 1
+}
+
+function cm_open_copy(ev) :
+{
+    if (SEL_NAME == ``) {
+        cm_msg(`无连接可复制（先在列表选择）`)
+        return 0
+    }
+    var any entry = cm_load_entry(SEL_NAME)
+    if (type_of(entry) != `dict`) {
+        cm_msg(`无法读取连接 ` + SEL_NAME)
+        return 0
+    }
+    FORM_MODE = `copy`
+    EDIT_ORIG = ``
+    cm_form_clear()
+    cm_form_fill_entry(entry)
+    gui.set_text(FORM_TTL, `复制连接（基于 ` + SEL_NAME + ` 模板新建，请填写新名字）`)
+    cm_show_panel(`form`)
+    cm_msg(`基于 ` + SEL_NAME + ` 复制，请填写新名字`)
+    gui.focus(F_NAME)
+    return 1
+}
+
+function cm_all_digits(string s) :
+{
+    if (str_len(s) == 0) {
+        return 0
+    }
+    var int i = 0
+    while (i < str_len(s)) {
+        var int c = ord(str_char_at(s, i))
+        if (c < 48 or c > 57) {
+            return 0
+        }
+        i = i + 1
+    }
+    return 1
+}
+
+// cm_form_save：校验 → 名字留空用 IP → config_save_server 落盘 → 回列表（Shell cm_submit_form 对拷；
+// 保存不直接连接，连接由列表双击触发）
+function cm_form_save(ev) :
+{
+    var string name = str_trim(gui.text(F_NAME))
+    var string host = str_trim(gui.text(F_HOST))
+    var string ports = str_trim(gui.text(F_PORT))
+    var string user = str_trim(gui.text(F_USER))
+    var string pass = gui.text(F_PASS)
+    var string identity = str_trim(gui.text(F_KEY))
+    var string kpass = gui.text(F_KEYPASS)
+    if (host == ``) {
+        cm_form_err(`IP/主机不能为空`)
+        return 0
+    }
+    var int port = 22
+    if (ports != ``) {
+        if (cm_all_digits(ports) == 0) {
+            cm_form_err(`端口非法：` + ports)
+            return 0
+        }
+        port = to_int(ports)
+        if (port <= 0 or port > 65535) {
+            cm_form_err(`端口超出范围：` + ports)
+            return 0
+        }
+    }
+    if (name == ``) {
+        name = host
+    }
+    try {
+        config.config_save_server(CFG_PATH, name, host, user, port, pass, identity, kpass)
+    } catch (e) {
+        cm_form_err(`保存失败：` + to_string(e))
+        return 0
+    }
+    if (FORM_MODE == `edit` and EDIT_ORIG != `` and EDIT_ORIG != name) {
+        config.config_delete_server(CFG_PATH, EDIT_ORIG)
+    }
+    cm_show_panel(`browse`)
+    cm_refresh()
+    SEL_NAME = name
+    cm_msg(`已保存 ` + name)
+    return 1
+}
+
+function cm_form_cancel(ev) :
+{
+    cm_show_panel(`browse`)
+    cm_msg(`已取消`)
+    return 1
+}
+
+// 私钥浏览：经 gui_bus 串行队列（同一父窗口一个在途；N5 注入模式可测）
+function cm_key_browse(ev) :
+{
+    var any loc = null
+    var string cur = str_trim(gui.text(F_KEY))
+    if (cur != ``) {
+        loc = cur
+    }
+    gui_bus.bus_file_dialog(`cm_on_keyfile`, `open`, false, loc)
+    return 1
+}
+
+function cm_on_keyfile(ev) :
+{
+    if (to_string(dict_get(ev, `status`)) != `ok`) {
+        return 0
+    }
+    var any paths = dict_get(ev, `paths`)
+    if (type_of(paths) != `list` or list_size(paths) == 0) {
+        return 0
+    }
+    gui.set_text(F_KEY, to_string(list_get(paths, 0)))
+    return 1
+}
+
+// ==================== 删除（页内 confirm 态，G4 裁决）====================
+
+function cm_open_delete(ev) :
+{
+    if (SEL_NAME == ``) {
+        cm_msg(`无连接可删除（先在列表选择）`)
+        return 0
+    }
+    DEL_NAME = SEL_NAME
+    gui.set_text(CONFIRM_LBL, `删除连接 ` + DEL_NAME + ` ？将写回 ` + CFG_PATH)
+    cm_show_panel(`confirm`)
+    return 1
+}
+
+function cm_del_yes(ev) :
+{
+    var string name = DEL_NAME
+    DEL_NAME = ``
+    cm_show_panel(`browse`)
+    if (name == ``) {
+        return 0
+    }
+    config.config_delete_server(CFG_PATH, name)
+    if (SEL_NAME == name) {
+        SEL_NAME = ``
+    }
+    cm_refresh()
+    cm_msg(`已删除连接 ` + name)
+    return 1
+}
+
+function cm_del_no(ev) :
+{
+    DEL_NAME = ``
+    cm_show_panel(`browse`)
+    cm_msg(`已取消`)
     return 1
 }

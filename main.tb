@@ -1,12 +1,17 @@
 // main.tb — gshell 入口 + 主窗口框架（G2：单窗口状态机（登录↔主页）、菜单栏、全局键路由、
-// resize→vt、状态栏、直连 CLI；G0 骨架的登录页占位升级为 connmgr 真页）
+// resize→vt、状态栏、直连 CLI；G6：connmgr 全功能登录页、CLI/config 全字段生效（--config/-v/
+// 别名直连/口令补全待决态）、菜单全量（新建连接/打开配置目录/立即自检/关于/主题×3）、
+// 关窗确认（活动任务时页内覆盖层）、~/.myssh/gui.json 主题/字体配置最终化）
 //
 // 布局（docs/02 §4）：单窗口两副面孔——启动无参=登录页（connmgr，连接成功原地切主页）；
-// CLI 直连（config 别名/user@host + -p/-i/…）跳过登录页。主页 = gui.tabs 六页 + 底部状态栏
-// （连接态/任务/hint）。菜单栏一层下拉（库限制无自定义快捷键，动作走 menu 事件）。
+// CLI 直连（config 别名/user@host + -p/-i/…）跳过登录页（无私钥且无口令 → 登录页补口令，
+// Shell prompt_password 的 GUI 等价）。主页 = gui.tabs 六页 + 底部状态栏（连接态/任务/hint）。
+// 菜单栏一层下拉（库限制无自定义快捷键，动作走 menu 事件/直接 command）。
 // 全局保留键（窗口 handler 层先截）：Ctrl+Tab/Ctrl+Shift+Tab/Ctrl+PageUp/PageDown 切页、
 // Ctrl+1..6 跳页、Ctrl+Shift+V 粘贴、Ctrl+Shift+I 输入法聚焦；其余按键透传给当前视图
 // on_reserve_key → vt 编码（docs/02 §5 分层；焦点模型见 view_shell 头注 + spike4 实测）。
+// 关窗：close 事件绑定 → 有活动任务（或连接建立中）时页内确认覆盖层（place 全窗，真按钮，
+// automation 同路径——G4 页内 confirm 裁决延伸）；无活动任务直接销毁窗口。
 // 焦点锚点：常驻状态栏角落（可聚焦 button）——各视图「退出输入态」统一停靠点。实测注记
 // （spike4，回写 docs/02 §5）：无绑定时打印/方向/F 键/Esc/Ctrl 组合照常落窗口 handler ✓；
 // 空格/回车触发的是 button 激活 click、Tab 移焦（这三键在锚点态不到窗口——shell 页因此
@@ -14,7 +19,8 @@
 //
 // 运行（在 gshell 根目录；直跑与打包产物两条路等价；装配解析见 main.manifest/G0 注记）：
 //   目视：      vm main.tb                （无参 → 登录页；`main` 参数 → 直接主页形态）
-//   自检：      vm main.tb selfcheck      （G0 回归：六 tab/状态栏/注册表/tick + 快照）
+//   纯 CLI：    vm main.tb --version | -h | --help | --selftest   （不开窗口，Shell 对拍）
+//   自检：      vm main.tb selfcheck      （G0 回归：六 tab/状态栏/注册表/tick + 快照 + G6 件）
 //   E2E：       SDL_VIDEO_DRIVER=offscreen vm main.tb e2e <host> <port> <user> <password> [-w]
 //              （真机本地 sshd（127.0.0.1:2222，红线）；golden 见 testcase/g2_golden/）
 //   G3 E2E：    SDL_VIDEO_DRIVER=offscreen vm main.tb e2efiles <host> <port> <user> <password> [-w]
@@ -23,6 +29,11 @@
 //   G4 E2E：    SDL_VIDEO_DRIVER=offscreen vm main.tb e2eg4 <host> <port> <user> <pw|私钥路径> [-w]
 //              （真机 sshd：-L/-D/-R/≥10 并发 + Tasks 联动；golden 见 testcase/g4_golden/；
 //               第 4 参为存在的文件路径时按 identity 私钥直连——临时测试密钥惯例）
+//   G5 离线：   SDL_VIDEO_DRIVER=offscreen vm main.tb g5check   （agent mock 全 GUI 流程）
+//   G5 E2E：    SDL_VIDEO_DRIVER=offscreen vm main.tb e2eg5 <host> <port> <user> <pw|私钥路径> [-w]
+//   G6 离线：   SDL_VIDEO_DRIVER=offscreen vm main.tb g6check   （登录页全功能/主题/关窗确认）
+//   G6 E2E：    SDL_VIDEO_DRIVER=offscreen vm main.tb e2eg6 <host> <port> <user> <pw|私钥路径> [-w]
+//              （真机 sshd：别名直连/CLI 全字段对拍/新建删除全流程/主题/关窗确认；golden g6_golden/）
 //   直连：      vm main.tb user@host -p 2222 -i keyfile --config path …（Shell config 快照）
 
 use gui
@@ -43,6 +54,7 @@ use fwd
 use shfs
 use vt
 use ssh_conn as conn
+use ssh_wire as w
 
 var int W = 0
 var int TABS = 0
@@ -56,6 +68,7 @@ var int MODE = 0              // 0=登录页 1=主页（ADR-4 单窗口状态机
 var int TASKS_INITED = 0
 var dict LAST_CFG = dict_new()
 var dict MENU_JUMPS = dict_new()      // menu 项 ID → 跳页序号（1..6）
+var dict MENU_ACTS = dict_new()       // menu 项 ID → 动作函数名（G6：主题×3/新建连接/配置目录/自检/关于）
 var list VIEW_NAMES = list_new()
 var int PASS = 0
 var int FAIL = 0
@@ -64,6 +77,19 @@ var string MODE_ARG = ``
 var dict CLI = dict_new()
 var int G4_SRV = 0                      // e2eg4：进程内 -R 回环 HTTP echo 服务开关（emit 任务）
 var dict __G4_NF_SRC = dict_new()
+
+// G6：版本/关窗确认/主题/信息对话框
+const string GSHELL_VERSION = `0.1.0`
+const string GSHELL_SNAPSHOT_BASE = `myssh @3d3debc`
+var int QUIT_WIN = 0                    // 关窗确认模态子窗口（有活动任务时按需创建；0 = 未开）
+var int QUIT_LBL = 0
+var int BTN_QUIT_YES = 0
+var int BTN_QUIT_NO = 0
+var int QUIT_SHOWN = 0
+var string THEME_MODE = `system`        // system | light | dark（gui.json 持久化）
+var string GUI_CFG_OVERRIDE = ``        // 测试用 gui.json 路径覆盖（空 = ~/.myssh/gui.json）
+var list DLG_LINES = list_new()         // 信息对话框内容（关于/自检共用）
+var string CFG_PATH_MAIN = ``           // 生效的 config.json 路径（--config 覆盖后）
 
 // ==================== 小工具 ====================
 
@@ -307,11 +333,14 @@ function main_apply_forwards() :
 }
 
 // ==================== 菜单栏（docs/02 §4；一层下拉，无自定义快捷键）====================
+// 参数化动作（六页跳转）经窗口 menu 事件按项 ID 分发（MENU_JUMPS）；无参动作直接挂
+// command（MENU_ACTS 仅登记给自检断言/文档普查用）。
 
 function build_menus() :
 {
     var int ms = gui.menu(W, `会话(S)`)
-    gui.menu_item(ms, `新建连接…`, command: `mn_stub`)
+    var int mnew = gui.menu_item(ms, `新建连接…`, command: `mn_new_connection`)
+    dict_set(MENU_ACTS, to_string(mnew), `mn_new_connection`)
     gui.menu_item(ms, `断开`, command: `main_disconnect`)
     gui.menu_item(ms, `重新连接`, command: `main_reconnect`)
     gui.menu_separator(ms)
@@ -331,12 +360,23 @@ function build_menus() :
         dict_set(MENU_JUMPS, to_string(item), i + 1)
         i = i + 1
     }
+    gui.menu_separator(mv)
+    // 主题（G6：库默认跟随系统，菜单可钉住亮/暗——即时生效并持久化 gui.json）
+    var int mts = gui.menu_item(mv, `主题 → 跟随系统`, command: `mn_theme_system`)
+    dict_set(MENU_ACTS, to_string(mts), `mn_theme_system`)
+    var int mtl = gui.menu_item(mv, `主题 → 亮色`, command: `mn_theme_light`)
+    dict_set(MENU_ACTS, to_string(mtl), `mn_theme_light`)
+    var int mtd = gui.menu_item(mv, `主题 → 暗色`, command: `mn_theme_dark`)
+    dict_set(MENU_ACTS, to_string(mtd), `mn_theme_dark`)
     var int mt = gui.menu(W, `工具(T)`)
     gui.menu_item(mt, `部署 agent`, command: `mn_deploy_agent`)
-    gui.menu_item(mt, `打开配置目录（G6）`, command: `mn_stub`)
-    gui.menu_item(mt, `立即自检（G7）`, command: `mn_stub`)
+    var int mdir = gui.menu_item(mt, `打开配置目录`, command: `mn_open_cfg_dir`)
+    dict_set(MENU_ACTS, to_string(mdir), `mn_open_cfg_dir`)
+    var int mst = gui.menu_item(mt, `立即自检`, command: `mn_selftest`)
+    dict_set(MENU_ACTS, to_string(mst), `mn_selftest`)
     var int mh = gui.menu(W, `帮助(H)`)
-    gui.menu_item(mh, `关于 / 版本`, command: `mn_stub`)
+    var int mab = gui.menu_item(mh, `关于 / 版本`, command: `mn_about`)
+    dict_set(MENU_ACTS, to_string(mab), `mn_about`)
     gui.on(W, `menu`, `on_menu_event`)
 }
 
@@ -349,9 +389,494 @@ function on_menu_event(ev) :
     return 1
 }
 
-function mn_stub(ev) :
+// 菜单「新建连接」：断开当前会话回登录页（单窗口状态机不能两存——ADR-4）；已在登录页则提示。
+function mn_new_connection(ev) :
 {
-    print(`gshell: 该项在 G5/G6/G7 落地`)
+    if (gui_bus.bus_connecting() == 1) {
+        gui_bus.bus_set_hint(`连接建立中，请稍候`)
+        return 0
+    }
+    if (MODE == 1) {
+        on_session_end(`新建连接`)
+        gui_bus.bus_set_hint(`已断开——登录页选择或新建连接`)
+        return 1
+    }
+    gui_bus.bus_set_hint(`已在登录页`)
+    return 1
+}
+
+// 菜单「退出」：与关窗同路径（有活动任务 → 页内确认覆盖层，docs/03 §8）
+function mn_quit(ev) :
+{
+    main_request_quit()
+    return 1
+}
+
+// ==================== 关窗确认（G6：有活动任务时模态子窗口，automation 同路径）====================
+// 裁决注记：不用 gui.dialog（阻塞事件循环，G4 裁决）；也不用主窗内 place 覆盖层——实测
+// place 的覆盖层被后布局的 listbox 命中测试压住（act 拒点「被盖住」，兄弟 z 序不受创建序
+// 控制）。落地 = 普通模态子窗口（parent: W, modal: true）：不跑嵌套事件循环（mainloop 照转、
+// bus_tick 照跑），按钮是真控件（act 同路径），模态性还天然挡住主窗误点。按需创建、答完销毁。
+
+function main_quit_open(string why) :
+{
+    if (QUIT_WIN != 0) {
+        return QUIT_WIN
+    }
+    QUIT_WIN = gui.window(`退出确认`, 460, 150, parent: W, modal: true)
+    QUIT_LBL = gui.label(QUIT_WIN, why)
+    gui.describe(QUIT_LBL, name: `quit confirm text`)
+    gui.pack(QUIT_LBL, padx: 16, pady: 12)
+    var int qrow = gui.frame(QUIT_WIN)
+    BTN_QUIT_YES = gui.button(qrow, `仍要退出`, command: `main_quit_yes`)
+    gui.describe(BTN_QUIT_YES, name: `quit confirm yes`)
+    gui.pack(BTN_QUIT_YES, side: `left`, padx: 6, pady: 6)
+    BTN_QUIT_NO = gui.button(qrow, `取消`, command: `main_quit_no`)
+    gui.describe(BTN_QUIT_NO, name: `quit confirm cancel`)
+    gui.pack(BTN_QUIT_NO, side: `left`, padx: 6, pady: 6)
+    gui.pack(qrow, side: `bottom`, fill: `x`)
+    gui.on(QUIT_WIN, `key`, `main_quit_key`)
+    try {
+        gui.focus(BTN_QUIT_NO)
+    } catch (e) {
+        // 聚焦失败不致命（按钮仍可点）
+    }
+    QUIT_SHOWN = 1
+    return QUIT_WIN
+}
+
+function main_active_task_count() :
+{
+    var int n = 0
+    for each (t in tasks.tasks_snapshot()) {
+        if (to_string(dict_get(t, `state`)) == `active`) {
+            n = n + 1
+        }
+    }
+    return n
+}
+
+// 关窗/退出统一入口：有活动任务或连接建立中 → 模态确认窗；否则直接销毁主窗（mainloop 随之返回）
+function main_request_quit() :
+{
+    var int act = main_active_task_count()
+    if (act > 0 or gui_bus.bus_connecting() == 1) {
+        var string why = `仍有 ` + to_string(act) + ` 个活动任务（传输/转发/远端命令），退出将中断它们。`
+        if (gui_bus.bus_connecting() == 1) {
+            why = `连接正在建立中，退出将中断。`
+        }
+        main_quit_open(why)
+        return 1
+    }
+    main_do_quit()
+    return 0
+}
+
+// main_do_quit：退出收口——先停 bus 定时器再销毁窗口（否则已排队的一拍 timer 写已销毁控件）
+function main_do_quit() :
+{
+    gui_bus.bus_stop()
+    gui.destroy(W)
+    return 1
+}
+
+function main_on_close(ev) :
+{
+    // close 已绑定 → 库不再默认关窗，由本 handler 决定（docs：绑定即接管）
+    main_request_quit()
+    return 1
+}
+
+function main_quit_key(ev) :
+{
+    if (str_lower(to_string(dict_get(ev, `key`))) == `escape`) {
+        main_quit_no(null)
+    }
+    return 1
+}
+
+function main_quit_yes(ev) :
+{
+    QUIT_SHOWN = 0
+    // 关父窗口连带关子窗口（库行为），不必先销毁确认窗
+    main_do_quit()
+    return 1
+}
+
+function main_quit_no(ev) :
+{
+    QUIT_SHOWN = 0
+    if (QUIT_WIN != 0) {
+        gui.destroy(QUIT_WIN)
+        QUIT_WIN = 0
+    }
+    return 1
+}
+
+function main_quit_shown() :
+{
+    return QUIT_SHOWN
+}
+
+function main_h_quit_win() :
+{
+    return QUIT_WIN
+}
+
+function main_h_quit_lbl() :
+{
+    return QUIT_LBL
+}
+
+function main_h_quit_yes() :
+{
+    return BTN_QUIT_YES
+}
+
+function main_h_quit_no() :
+{
+    return BTN_QUIT_NO
+}
+
+// ==================== 主题与 gui.json（G6：主题/字体配置最终化，docs/02 §7）====================
+// ~/.myssh/gui.json（GUI 层自有文件，不入 config 快照——快照 defaults 未知字段会告警）：
+//   {"theme":"system|light|dark", "font_size":6..96, "accent":"#rrggbb", "fonts":["path.ttf",…]}
+// 启动时应用（窗口创建前）：theme 钉住/交还系统；font_size/accent 经 gui.theme；fonts 逐个
+// gui.font_add 追加链尾（G0 尖峰①结论的「组合字体入口」——拉丁+CJK 宽度比匹配的字体文件
+// 放这里即可参与回退链；等宽链首仍由 TABBY_GUI_FONT 部署侧决定，运行期不可改）。
+
+function main_gui_cfg_path() :
+{
+    if (GUI_CFG_OVERRIDE != ``) {
+        return GUI_CFG_OVERRIDE
+    }
+    return config.config_home() + `/.myssh/gui.json`
+}
+
+function main_gui_cfg_set_path(p) :
+{
+    GUI_CFG_OVERRIDE = to_string(p)
+    return 1
+}
+
+function main_gui_cfg_load() :
+{
+    var string p = main_gui_cfg_path()
+    if (file_exists(p) != 1) {
+        return dict_new()
+    }
+    var any parsed = json_parse(file_read(p))
+    if (type_of(parsed) != `dict`) {
+        print(`gshell: 警告: gui.json 解析失败，忽略（` + p + `）`)
+        return dict_new()
+    }
+    return parsed
+}
+
+function main_gui_cfg_save_theme(string mode) :
+{
+    var string p = main_gui_cfg_path()
+    var string dir = config.config_dir_of(p)
+    if (dir != `` and dir_exists(dir) == 0) {
+        dir_create(dir)
+    }
+    var dict root = main_gui_cfg_load()
+    dict_set(root, `theme`, mode)
+    file_write(p, json_stringify(root, 2))
+    return 1
+}
+
+function main_theme_label(string mode) :
+{
+    if (mode == `dark`) {
+        return `暗色`
+    }
+    if (mode == `light`) {
+        return `亮色`
+    }
+    return `跟随系统`
+}
+
+// main_apply_theme：只改调色板与 THEME_MODE（不落盘不发 hint——启动应用与菜单切换共用）
+function main_apply_theme(string mode) :
+{
+    if (mode == `dark`) {
+        gui.theme(dark: true)
+    } else if (mode == `light`) {
+        gui.theme(dark: false)
+    } else {
+        mode = `system`
+        gui.theme(dark: null)
+    }
+    THEME_MODE = mode
+    return 1
+}
+
+// 菜单切换：即时生效 + 持久化 + hint 反馈（验收面「亮暗切换即时生效」）
+function main_set_theme(string mode) :
+{
+    main_apply_theme(mode)
+    main_gui_cfg_save_theme(THEME_MODE)
+    gui_bus.bus_set_hint(`主题：` + main_theme_label(THEME_MODE) + `（已持久化 ` + main_gui_cfg_path() + `）`)
+    return 1
+}
+
+function main_theme_mode() :
+{
+    return THEME_MODE
+}
+
+function mn_theme_system(ev) :
+{
+    return main_set_theme(`system`)
+}
+
+function mn_theme_light(ev) :
+{
+    return main_set_theme(`light`)
+}
+
+function mn_theme_dark(ev) :
+{
+    return main_set_theme(`dark`)
+}
+
+function main_gui_cfg_apply() :
+{
+    var dict g = main_gui_cfg_load()
+    var any tv = dict_get(g, `theme`)
+    if (type_of(tv) == `string`) {
+        try {
+            main_apply_theme(to_string(tv))
+        } catch (e) {
+            print(`gshell: 警告: 主题应用失败 ` + to_string(e))
+        }
+    }
+    var any fs = dict_get(g, `font_size`)
+    if (type_of(fs) == `int` and to_int(fs) >= 6 and to_int(fs) <= 96) {
+        try {
+            gui.theme(font_size: to_int(fs))
+        } catch (e) {
+            print(`gshell: 警告: font_size 应用失败 ` + to_string(e))
+        }
+    }
+    var any ac = dict_get(g, `accent`)
+    if (type_of(ac) == `string` and to_string(ac) != ``) {
+        try {
+            gui.theme(accent: to_string(ac))
+        } catch (e) {
+            print(`gshell: 警告: accent 应用失败 ` + to_string(e))
+        }
+    }
+    var any fl = dict_get(g, `fonts`)
+    if (type_of(fl) == `list`) {
+        for each (fp in fl) {
+            var string fpath = config.config_expand(to_string(fp))
+            if (file_exists(fpath) == 1) {
+                if (gui.font_add(fpath) == false) {
+                    print(`gshell: 警告: 字体加载失败 ` + fpath)
+                }
+            } else {
+                print(`gshell: 警告: gui.json fonts 文件不存在，跳过 ` + fpath)
+            }
+        }
+    }
+    return 1
+}
+
+// ==================== 信息对话框（关于/自检结果共用；独立问答允许 gui.dialog——docs/03 §9）====================
+
+function mn_dlg_build(d) :
+{
+    var string content = ``
+    var int i = 0
+    while (i < list_size(DLG_LINES)) {
+        content = content + to_string(list_get(DLG_LINES, i)) + `\n`
+        i = i + 1
+    }
+    var int brow = gui.frame(d)
+    var int bok = gui.button(brow, `关闭`, command: `mn_dlg_close`)
+    gui.pack(bok, side: `right`, padx: 8, pady: 6)
+    gui.pack(brow, side: `bottom`, fill: `x`)
+    var int ta = gui.textarea(d, text: content, width: 68, height: 16, wrap: `word`, readonly: true, scrollbar: true)
+    gui.pack(ta, fill: `both`, expand: true, padx: 8, pady: 8)
+    return 1
+}
+
+function mn_dlg_close(ev) :
+{
+    gui.dialog_cancel(dict_get(ev, `window`))
+    return 1
+}
+
+function mn_show_dialog(string title) :
+{
+    gui.dialog(title, `mn_dlg_build`, width: 560, height: 380, parent: W, modal: true)
+    return 1
+}
+
+function mn_about(ev) :
+{
+    DLG_LINES = list_new()
+    list_push(DLG_LINES, `gshell ` + GSHELL_VERSION + ` — 纯 Tabby GUI SSH-2 客户端`)
+    list_push(DLG_LINES, `协议/业务快照基线：` + GSHELL_SNAPSHOT_BASE + `（零改动，C10）`)
+    list_push(DLG_LINES, `六视图：Shell / Files / Tasks / Ports / Mirror / Command`)
+    list_push(DLG_LINES, ``)
+    var dict gi = gui.info()
+    list_push(DLG_LINES, `gui 后端：video=` + to_string(dict_get(gi, `video`)) + `  renderer=` + to_string(dict_get(gi, `renderer`)))
+    list_push(DLG_LINES, `SDL ` + to_string(dict_get(gi, `sdl`)) + `  scale=` + to_string(dict_get(gi, `scale`)) + `  dark=` + to_string(dict_get(gi, `dark`)) + `  shaper=` + to_string(dict_get(gi, `shaper`)))
+    var any fonts = dict_get(gi, `fonts`)
+    if (type_of(fonts) == `list`) {
+        list_push(DLG_LINES, `字体链（` + to_string(list_size(fonts)) + `）：` + to_string(fonts))
+    }
+    list_push(DLG_LINES, ``)
+    list_push(DLG_LINES, `主题：` + main_theme_label(THEME_MODE) + `（视图菜单可切换；配置文件 ` + main_gui_cfg_path() + `）`)
+    list_push(DLG_LINES, `全局键：Ctrl+1..6 跳页 · Ctrl+Tab/Ctrl+PgUp/PgDn 切页 · Ctrl+Shift+V 粘贴 · Ctrl+Shift+I 中文输入`)
+    return mn_show_dialog(`关于 gshell`)
+}
+
+// ==================== 自检（--selftest CLI 与 工具→立即自检 共用核，Shell selftest 对拷）====================
+
+// main_selftest_core：ssh_wire RFC 4251 编解码往返（headless 安全，不开窗口也能跑）→ fail 数
+function main_selftest_core() :
+{
+    var int fail = 0
+    var list b = list_new()
+    w.wire_put_u32(b, 0x12345678)
+    var stream enc = list_to_stream(b)
+    if (stream_to_hexstr(enc) != `12345678`) {
+        print(`  FAIL u32 encode`)
+        fail = fail + 1
+    }
+    var list r = w.wire_take_u32(enc, 0)
+    if (list_get(r, 0) != 0x12345678) {
+        print(`  FAIL u32 decode`)
+        fail = fail + 1
+    }
+    var string payload = `a` + chr(0) + `b`
+    var list bs = list_new()
+    w.wire_put_string(bs, payload)
+    var list rs = w.wire_take_string(list_to_stream(bs), 0)
+    if (stream_to_hexstr(list_get(rs, 0)) != `610062`) {
+        print(`  FAIL string NUL round-trip`)
+        fail = fail + 1
+    }
+    var string kk = `ff00000000000000000000000000000000000000000000000000000000000001`
+    var list bm = list_new()
+    w.wire_put_mpint32(bm, hexstr_to_stream(kk))
+    var list rm = w.wire_take_mpint32(list_to_stream(bm), 0)
+    if (stream_to_hexstr(list_get(rm, 0)) != kk) {
+        print(`  FAIL mpint32 round-trip`)
+        fail = fail + 1
+    }
+    return fail
+}
+
+function mn_selftest(ev) :
+{
+    DLG_LINES = list_new()
+    var int fail = main_selftest_core()
+    if (fail == 0) {
+        list_push(DLG_LINES, `ok  ssh_wire RFC 4251 编解码往返（u32 / string+NUL / mpint32）`)
+    } else {
+        list_push(DLG_LINES, `FAIL  ssh_wire 往返 ` + to_string(fail) + ` 项`)
+    }
+    // GUI 侧快速件（selfcheck 的精简子集——菜单入口在窗口存活期运行）
+    if (gui_bus.bus_view_count() == 6) {
+        list_push(DLG_LINES, `ok  视图注册表 = 6`)
+    } else {
+        list_push(DLG_LINES, `FAIL  视图注册表 = ` + to_string(gui_bus.bus_view_count()))
+        fail = fail + 1
+    }
+    if (gui_bus.bus_tick_count() >= 1) {
+        list_push(DLG_LINES, `ok  bus_tick 运行中（` + to_string(gui_bus.bus_tick_count()) + ` 拍）`)
+    } else {
+        list_push(DLG_LINES, `FAIL  bus_tick 未运行`)
+        fail = fail + 1
+    }
+    var any node = gui.tree(TABS, 0)
+    if (to_int(dict_get(node, `count`)) == 6) {
+        list_push(DLG_LINES, `ok  六标签页在册`)
+    } else {
+        list_push(DLG_LINES, `FAIL  标签页数异常`)
+        fail = fail + 1
+    }
+    list_push(DLG_LINES, ``)
+    if (fail == 0) {
+        list_push(DLG_LINES, `自检通过（gshell ` + GSHELL_VERSION + `）`)
+    } else {
+        list_push(DLG_LINES, `自检失败 ` + to_string(fail) + ` 项`)
+    }
+    return mn_show_dialog(`立即自检`)
+}
+
+// ==================== 打开配置目录（工具菜单）====================
+
+function mn_open_cfg_dir(ev) :
+{
+    var string dir = config.config_dir_of(CFG_PATH_MAIN)
+    if (dir == ``) {
+        dir = config.config_home() + `/.myssh`
+    }
+    if (dir_exists(dir) == 0) {
+        dir_create(dir)
+    }
+    var string cmd = `xdg-open ` + dir
+    if (get_os() == `windows`) {
+        // explorer 对带空格路径要引号；退出码非 0 是常态，不据此报错
+        cmd = `explorer "` + dir + `"`
+    } else if (get_os() == `macos`) {
+        cmd = `open ` + dir
+    }
+    var int h = new_process(cmd)
+    if (h <= 0) {
+        gui_bus.bus_set_hint(`打开配置目录失败：` + dir)
+        return 0
+    }
+    gui.after(8000, `mn_proc_reap`, h)
+    gui_bus.bus_set_hint(`已打开配置目录 ` + dir)
+    return 1
+}
+
+// 延迟收割（打开器进程短命；不阻塞主线程——handler 微秒纪律 R6）
+function mn_proc_reap(arg) :
+{
+    var int h = to_int(arg)
+    if (h > 0) {
+        process_close(h)
+    }
+    return 1
+}
+
+// ==================== CLI 直连（G6 全字段；Shell run() 直连路径对拍）====================
+
+// main_cli_start(argv)：config_load 全字段生效 → verbose 打印（Shell 同款三行）→
+// 无私钥文件且无口令 → 登录页口令补全待决态（Shell prompt_password 的 GUI 等价，返回 2）；
+// 否则 bus_connect_async 直连（返回 1）。配置错误 → hint + 0。
+function main_cli_start(list argv) :
+{
+    var any cfg = null
+    try {
+        cfg = config.config_load(argv)
+    } catch (e) {
+        print(`gshell: ` + to_string(e))
+        gui_bus.bus_set_hint(to_string(e))
+        return 0
+    }
+    if (type_of(cfg) != `dict`) {
+        return 0
+    }
+    if (to_int(dict_get(cfg, `verbose`)) == 1) {
+        print(`gshell ` + GSHELL_VERSION)
+        print(`目标：` + to_string(dict_get(cfg, `user`)) + `@` + to_string(dict_get(cfg, `host`)) + `:` + to_string(dict_get(cfg, `port`)))
+        print(`escape_key：` + to_string(dict_get(cfg, `escape_key`)) + `（GUI 已废除逃逸键，仅全局保留键）  identity：` + to_string(dict_get(cfg, `identity`)))
+    }
+    if (file_exists(to_string(dict_get(cfg, `identity`))) == 0 and dict_has(cfg, `password`) == false) {
+        print(`gshell: 无私钥且无口令——登录页补全口令后连接`)
+        connmgr.cm_request_pending(cfg)
+        return 2
+    }
+    gui_bus.bus_connect_async(cfg)
     return 1
 }
 
@@ -369,12 +894,6 @@ function mn_deploy_agent(ev) :
     agent_ui.va_ensure_connect()
     main_jump(5)
     gui_bus.bus_set_hint(`agent 部署中——Mirror 页显示状态（部署/启动/就绪）`)
-    return 1
-}
-
-function mn_quit(ev) :
-{
-    gui.destroy(W)
     return 1
 }
 
@@ -435,13 +954,20 @@ function main_on_key(ev) :
 // gui_bus 保留键档（docs/02 §4/§5）：命中返回 1 消费；否则路由到当前视图
 function main_reserved(key, mods) :
 {
-    if (MODE != 1) {
-        return 0
-    }
     var string k = str_lower(to_string(key))
     var int m = to_int(mods)
     var int ctrl = bit_and(m, 64)
     var int shift = bit_and(m, 1)
+    // 关窗确认覆盖层显示中：Esc = 取消；其余键吞掉（覆盖层是准模态，不透给底下视图）
+    if (QUIT_SHOWN == 1) {
+        if (k == `escape`) {
+            main_quit_no(null)
+        }
+        return 1
+    }
+    if (MODE != 1) {
+        return 0
+    }
     if (k == `tab` and ctrl == 64) {
         if (shift == 1) {
             return main_jump_next(-1)
@@ -529,6 +1055,14 @@ function run_selfcheck() :
     ck(`view_ports 真构建（规则列表在册）`, view_ports.vp_h_list() != 0)
     ck(`view_mirror 真构建（目录输入/部署按钮在册）`, view_mirror.vm_h_ldir() != 0 and view_mirror.vm_h_deploy() != 0)
     ck(`view_command 真构建（命令列表/响应区在册）`, view_command.vc_h_list() != 0 and view_command.vc_h_resp() != 0)
+    ck(`connmgr 三态件在册（表单/删除确认）`, connmgr.cm_h_form_save() != 0 and connmgr.cm_h_del_yes() != 0 and connmgr.cm_h_list() != 0)
+    // 关窗确认窗（按需创建）：开→在册→取消→销毁往返
+    main_quit_open(`自检：关窗确认窗往返`)
+    var int qw_ok = main_h_quit_win() != 0 and gui.window_count() == 2
+    main_quit_no(null)
+    ck(`关窗确认窗开/关往返`, qw_ok and main_h_quit_win() == 0 and gui.window_count() == 1)
+    ck(`菜单动作表登记（主题×3/新建连接/配置目录/自检/关于）`, dict_size(MENU_ACTS) >= 7)
+    ck(`selftest 核（ssh_wire 往返）全绿`, main_selftest_core() == 0)
     var stream png = gui.snapshot(W)
     ck(`snapshot 出 PNG`, stream_size(png) > 100 and stream_get(png, 1) == 80 and stream_get(png, 2) == 78 and stream_get(png, 3) == 71)
     file_write_stream(`spikes/out/gshell_g0.png`, png)
@@ -903,6 +1437,9 @@ function ef_wait_task(string titlepart, int timeout_s, int min_id) :
     return out
 }
 
+// 队列文本（golden/断言用）。G6 起过滤 `agent.sh` 行：G5「连接即部署」让登录即产生
+// agent 部署上传任务（type=upload）混入 Files 队列——它不属于 Files 页语义且出现时序
+// 随部署快慢漂移，断言与 golden 一律只看真传输行（e2efiles 队列 golden 基线随之更新）。
 function ef_queue_text() :
 {
     var int lb = view_files.vf_h_queue()
@@ -910,10 +1447,67 @@ function ef_queue_text() :
     var string out = ``
     var int i = 0
     while (i < n) {
-        out = out + to_string(gui.listbox_get(lb, i)) + `\n`
+        var string row = to_string(gui.listbox_get(lb, i))
+        if (str_find(row, `agent.sh`) < 0) {
+            out = out + row + `\n`
+        }
         i = i + 1
     }
     return out
+}
+
+// 队列行数/首行（agent.sh 行剔除后口径，与 ef_queue_text 同规则）
+function ef_queue_count_noagent() :
+{
+    var int lb = view_files.vf_h_queue()
+    var int n = to_int(gui.listbox_count(lb))
+    var int c = 0
+    var int i = 0
+    while (i < n) {
+        if (str_find(to_string(gui.listbox_get(lb, i)), `agent.sh`) < 0) {
+            c = c + 1
+        }
+        i = i + 1
+    }
+    return c
+}
+
+function ef_queue_row_noagent(int idx) :
+{
+    var int lb = view_files.vf_h_queue()
+    var int n = to_int(gui.listbox_count(lb))
+    var int c = 0
+    var int i = 0
+    while (i < n) {
+        var string row = to_string(gui.listbox_get(lb, i))
+        if (str_find(row, `agent.sh`) < 0) {
+            if (c == idx) {
+                return row
+            }
+            c = c + 1
+        }
+        i = i + 1
+    }
+    return ``
+}
+
+// 第 idx 个非 agent 行在 listbox 里的真实行号（act select 用；无 → -1）
+function ef_queue_lbrow_noagent(int idx) :
+{
+    var int lb = view_files.vf_h_queue()
+    var int n = to_int(gui.listbox_count(lb))
+    var int c = 0
+    var int i = 0
+    while (i < n) {
+        if (str_find(to_string(gui.listbox_get(lb, i)), `agent.sh`) < 0) {
+            if (c == idx) {
+                return i
+            }
+            c = c + 1
+        }
+        i = i + 1
+    }
+    return -1
 }
 
 // 当前最大任务 id（ef_wait_task 的 min_id 基线：点击前取，只认之后注册的新任务）
@@ -1003,10 +1597,10 @@ function run_e2e_files() :
     ck(`a.txt 两端 sha256 一致`, ef_local_sha(dldir + `/a.txt`) == ef_remote_sha(cwd3 + `/a.txt`))
     ck(`b.txt 两端 sha256 一致`, ef_local_sha(dldir + `/b.txt`) == ef_remote_sha(cwd3 + `/b.txt`))
     ef_settle(300)
-    ck(`队列 2 行 ✓ 终态`, gui.listbox_count(view_files.vf_h_queue()) == 2 and str_find(to_string(gui.listbox_get(view_files.vf_h_queue(), 0)), `✓`) >= 0)
-    ck(`SFTP 下载行带 sha✓`, str_find(to_string(gui.listbox_get(view_files.vf_h_queue(), 0)), `sha✓`) >= 0)
-    // 校验按钮：重算本地 sha 与传输记录比对
-    gui.act(view_files.vf_h_queue(), `select`, 0)
+    ck(`队列 2 行 ✓ 终态（剔除 agent 部署行）`, ef_queue_count_noagent() == 2 and str_find(ef_queue_row_noagent(0), `✓`) >= 0)
+    ck(`SFTP 下载行带 sha✓`, str_find(ef_queue_row_noagent(0), `sha✓`) >= 0)
+    // 校验按钮：重算本地 sha 与传输记录比对（选中第 0 个非 agent 行 = a.txt 下载）
+    gui.act(view_files.vf_h_queue(), `select`, ef_queue_lbrow_noagent(0))
     ef_settle(100)
     gui.act(view_files.vf_h_verify(), `click`)
     ef_settle(200)
@@ -1068,6 +1662,10 @@ function run_e2e_files() :
         print(`  (golden 基线已写入：e2e_files_queue.txt / e2e_files.png)`)
     } else {
         if (file_exists(`testcase/g3_golden/e2e_files_queue.txt`) == 1) {
+            if (qtext != file_read(`testcase/g3_golden/e2e_files_queue.txt`)) {
+                print(`    [golden-diff] actual:`)
+                print(qtext)
+            }
             ck(`队列 golden 一致`, qtext == file_read(`testcase/g3_golden/e2e_files_queue.txt`))
         } else {
             print(`  (无队列 golden——先 -w 生成)`)
@@ -2001,10 +2599,19 @@ function g5_wait_rtt(int seconds) :
     return gui_bus.bus_ping_ms() >= 0
 }
 
-// 本地目录递归清空（e2e fixture 幂等重建用；file_* 内置无递归删，逐层收）
+// 本地目录递归清空（e2e fixture 幂等重建用；file_* 内置无递归删，逐层收）。
+// 注：dir_list 对不存在目录实测返回 int 0（文档口径为 ""——分歧已登记），须先 dir_exists
+// 守卫 + any 承接，否则 `var string = dir_list(...)` 抛类型错（e2eg5 实测炸点）。
 function g5_rm_rf_local(dirpath) :
 {
-    var string listing = dir_list(dirpath)
+    if (dir_exists(dirpath) == 0) {
+        return 0
+    }
+    var any listing0 = dir_list(dirpath)
+    if (type_of(listing0) != `string`) {
+        return 0
+    }
+    var string listing = to_string(listing0)
     if (str_byte_len(listing) > 0) {
         for each (nm0 in str_split(listing, `,`)) {
             var string nm = to_string(nm0)
@@ -2318,6 +2925,450 @@ function run_e2e_g5() :
     gui.quit()
 }
 
+// ==================== G6 验收：离线自检 + 真机 E2E ====================
+// g6check：无 sshd/无显示器（offscreen）——登录页全功能 GUI 流程（act 驱动，automation 同路径）：
+//   列表渲染（临时 config，不碰真 ~/.myssh）/ 新建（校验三连：空主机/端口非数字/端口越界 →
+//   落盘字段断言）/ 名字留空用主机 / 编辑（预填含密码明文 + 改名=存新删旧）/ 复制（模板预填）/
+//   私钥浏览（N5 对话框注入）/ 删除（confirm 取消与确认 + 落盘）/ 无钥别名双击 → 口令补全
+//   待决态（Shell prompt_password GUI 等价，cfg 字段保留断言）/ 主题三态（像素级差异 +
+//   gui.json 持久化 + 启动应用 font_size）/ selftest 核 / 关窗确认（覆盖层 → 取消 → 无任务直关）。
+// e2eg6：真机本地 sshd（127.0.0.1:2222，红线）——别名双击直连 / 菜单新建连接断开回登录页 /
+//   CLI 全字段对拍（user@host + -p/-i/-L/-R/-D/--config/-v 纯函数断言 + main_cli_start 活体
+//   直连同源路径，连接后 forwards 自动注入 + -R greq ok）/ 别名直连（gshell <别名> 对拍）/
+//   登录页新建→连接→往返→删除全流程 / 主题亮暗活体切换（golden）/ 关窗确认（仍要退出销毁窗口）。
+
+function print_banner() :
+{
+    print(`gshell ` + GSHELL_VERSION + ` — 纯 Tabby GUI SSH-2 客户端（myssh 的 GUI 版，快照 ` + GSHELL_SNAPSHOT_BASE + `）`)
+    return 1
+}
+
+function print_usage() :
+{
+    print(`用法：gshell [[user@]host|别名] [-p port] [-i identity] [-L/-R/-D spec] [--config path] [-v]`)
+    print(`      gshell <别名>          查 config.json 的 servers 表（--config 可指定路径）`)
+    print(`      gshell                 无参数 → 图形登录页（别名列表/新建/编辑/复制/删除）`)
+    print(``)
+    print(`  --selftest      运行内置自检（ssh_wire RFC 4251 编解码往返）`)
+    print(`  --version       打印版本`)
+    print(`  -h, --help      显示本帮助`)
+    print(``)
+    print(`  GUI 全局键：Ctrl+1..6 跳页 · Ctrl+Tab / Ctrl+Shift+Tab / Ctrl+PgUp/PgDn 切页 ·`)
+    print(`              Ctrl+Shift+V 粘贴 · Ctrl+Shift+I 中文输入（终端页）。逃逸键废除（docs/03 §1）。`)
+    print(`  口令不经 CLI 传递；无私钥时登录页补全口令（Shell prompt_password 的 GUI 等价）。`)
+    print(`  主题/字体配置：~/.myssh/gui.json（theme/font_size/accent/fonts——组合字体入口，docs/02 §7）。`)
+    return 1
+}
+
+// hint 等待（bus_hint_text 含 needle；墙钟 deadline 限界——G5 纪律）
+function e2e_wait_hint(string needle, int seconds) :
+{
+    var int t0 = timestamp_ms()
+    while (timestamp_ms() - t0 < seconds * 1000) {
+        if (str_find(gui_bus.bus_hint_text(), needle) >= 0) {
+            return 1
+        }
+        gui.update(200)
+    }
+    return str_find(gui_bus.bus_hint_text(), needle) >= 0
+}
+
+// 临时 config 的 servers.<name> 原始条目断言用
+function g6_server(path, name) :
+{
+    return dict_get(config.config_root_servers(config.config_read_root(path)), name)
+}
+
+function run_g6check() :
+{
+    print(`== G6 离线自检（g6check：无 sshd，登录页全功能 + 主题 + 关窗确认）==`)
+    dir_create(`testcase/g6_tmp`)
+    var string CFG6 = ef_abs(`testcase/g6_tmp/config.json`)
+    var string GUI6 = ef_abs(`testcase/g6_tmp/gui.json`)
+    if (file_exists(CFG6) == 1) {
+        file_delete(CFG6)
+    }
+    if (file_exists(GUI6) == 1) {
+        file_delete(GUI6)
+    }
+    main_gui_cfg_set_path(GUI6)
+    // 种子两条别名：alpha=私钥（文件不存在 → 口令补全待决路径）、beta=已存口令
+    config.config_save_server(CFG6, `alpha`, `127.0.0.1`, `gautotest`, 2201, ``, `testcase/g6_tmp/nokey`, ``)
+    config.config_save_server(CFG6, `beta`, `127.0.0.1`, `root`, 2202, `secret`, ``, ``)
+    connmgr.cm_set_cfg_path(CFG6)
+    connmgr.cm_refresh()
+    g4_settle(300)
+    var int CL = connmgr.cm_h_list()
+    ck(`登录页：列表 = 2 别名（临时 config）`, gui.listbox_count(CL) == 2)
+    var string r0 = to_string(gui.listbox_get(CL, 0))
+    ck(`登录页：行格式 名字→user@host:port [key]`, str_find(r0, `alpha`) >= 0 and str_find(r0, `gautotest@127.0.0.1:2201`) >= 0 and str_find(r0, `[key]`) >= 0)
+    ck(`登录页：口令别名标 [pw]`, str_find(to_string(gui.listbox_get(CL, 1)), `[pw]`) >= 0)
+    // —— 新建：表单态 + 校验三连 + 落盘 ——
+    gui.act(connmgr.cm_h_new(), `click`)
+    g4_settle(150)
+    ck(`新建：进入表单态`, connmgr.cm_state_get() == `form` and connmgr.cm_form_mode_get() == `new`)
+    gui.act(connmgr.cm_h_form_save(), `click`)
+    g4_settle(120)
+    ck(`新建：空主机被拒`, str_find(gui.text(connmgr.cm_h_form_err()), `IP/主机不能为空`) >= 0)
+    gui.act(connmgr.cm_h_form_host(), `set_text`, `10.0.0.8`)
+    gui.act(connmgr.cm_h_form_port(), `set_text`, `abc`)
+    gui.act(connmgr.cm_h_form_save(), `click`)
+    g4_settle(120)
+    ck(`新建：端口非数字被拒`, str_find(gui.text(connmgr.cm_h_form_err()), `端口非法`) >= 0)
+    gui.act(connmgr.cm_h_form_port(), `set_text`, `70000`)
+    gui.act(connmgr.cm_h_form_save(), `click`)
+    g4_settle(120)
+    ck(`新建：端口越界被拒`, str_find(gui.text(connmgr.cm_h_form_err()), `超出范围`) >= 0)
+    gui.act(connmgr.cm_h_form_name(), `set_text`, `gamma`)
+    gui.act(connmgr.cm_h_form_port(), `set_text`, `2203`)
+    gui.act(connmgr.cm_h_form_user(), `set_text`, `u1`)
+    gui.act(connmgr.cm_h_form_pass(), `set_text`, `p1`)
+    gui.act(connmgr.cm_h_form_save(), `click`)
+    g4_settle(200)
+    ck(`新建：保存回列表 + 行出现`, connmgr.cm_state_get() == `browse` and g4_find_row(CL, `gamma`) >= 0)
+    ck(`新建：消息「已保存」`, str_find(gui.text(connmgr.cm_h_msg()), `已保存 gamma`) >= 0)
+    var any gm = g6_server(CFG6, `gamma`)
+    ck(`新建：落盘字段（host/port/user/password）`, type_of(gm) == `dict` and to_string(dict_get(gm, `host`)) == `10.0.0.8` and to_int(dict_get(gm, `port`)) == 2203 and to_string(dict_get(gm, `user`)) == `u1` and to_string(dict_get(gm, `password`)) == `p1`)
+    // 名字留空 → 用主机；端口留空 → 22
+    gui.act(connmgr.cm_h_new(), `click`)
+    g4_settle(120)
+    gui.act(connmgr.cm_h_form_host(), `set_text`, `1.2.3.4`)
+    gui.act(connmgr.cm_h_form_port(), `set_text`, ``)
+    gui.act(connmgr.cm_h_form_save(), `click`)
+    g4_settle(150)
+    var any ip4 = g6_server(CFG6, `1.2.3.4`)
+    ck(`新建：名字留空→用主机（端口默认 22）`, g4_find_row(CL, `1.2.3.4`) >= 0 and type_of(ip4) == `dict` and to_int(dict_get(ip4, `port`)) == 22)
+    // —— 编辑：预填（含密码明文）+ 改字段 + 改名=存新删旧 ——
+    gui.act(CL, `select`, g4_find_row(CL, `gamma`))
+    g4_settle(120)
+    gui.act(connmgr.cm_h_edit(), `click`)
+    g4_settle(150)
+    ck(`编辑：表单预填原值（含密码明文）`, connmgr.cm_form_mode_get() == `edit` and gui.text(connmgr.cm_h_form_host()) == `10.0.0.8` and gui.text(connmgr.cm_h_form_port()) == `2203` and gui.text(connmgr.cm_h_form_pass()) == `p1`)
+    gui.act(connmgr.cm_h_form_port(), `set_text`, `2204`)
+    gui.act(connmgr.cm_h_form_save(), `click`)
+    g4_settle(150)
+    var any gm2 = g6_server(CFG6, `gamma`)
+    ck(`编辑：保存生效（端口 2204）`, type_of(gm2) == `dict` and to_int(dict_get(gm2, `port`)) == 2204)
+    gui.act(CL, `select`, g4_find_row(CL, `gamma`))
+    g4_settle(100)
+    gui.act(connmgr.cm_h_edit(), `click`)
+    g4_settle(120)
+    gui.act(connmgr.cm_h_form_name(), `set_text`, `gamma2`)
+    gui.act(connmgr.cm_h_form_save(), `click`)
+    g4_settle(150)
+    ck(`编辑：改名 → 新在旧删（Shell 语义）`, type_of(g6_server(CFG6, `gamma2`)) == `dict` and type_of(g6_server(CFG6, `gamma`)) == `notfound` and g4_find_row(CL, `gamma2`) >= 0)
+    // —— 复制：模板预填 + 名字留空提示 ——
+    gui.act(CL, `select`, g4_find_row(CL, `gamma2`))
+    g4_settle(100)
+    gui.act(connmgr.cm_h_copy(), `click`)
+    g4_settle(120)
+    ck(`复制：预填模板 + 名字空 + 提示`, connmgr.cm_form_mode_get() == `copy` and gui.text(connmgr.cm_h_form_name()) == `` and gui.text(connmgr.cm_h_form_host()) == `10.0.0.8` and str_find(gui.text(connmgr.cm_h_msg()), `基于 gamma2 复制`) >= 0)
+    gui.act(connmgr.cm_h_form_name(), `set_text`, `gamma3`)
+    gui.act(connmgr.cm_h_form_save(), `click`)
+    g4_settle(150)
+    var any gm3 = g6_server(CFG6, `gamma3`)
+    ck(`复制：保存为新条目（同主机）`, g4_find_row(CL, `gamma3`) >= 0 and type_of(gm3) == `dict` and to_string(dict_get(gm3, `host`)) == `10.0.0.8`)
+    // —— 私钥浏览（N5 对话框注入，bus 串行队列同路径）——
+    gui_bus.bus_fd_inject_mode(1)
+    ef_inject_ok(`testcase/g6_tmp/keyfile`)
+    gui.act(connmgr.cm_h_new(), `click`)
+    g4_settle(100)
+    gui.act(connmgr.cm_h_form_browse(), `click`)
+    g4_settle(250)
+    ck(`私钥浏览：注入应答回填`, gui.text(connmgr.cm_h_form_key()) == `testcase/g6_tmp/keyfile`)
+    gui.act(connmgr.cm_h_form_cancel(), `click`)
+    g4_settle(120)
+    ck(`表单取消回列表`, connmgr.cm_state_get() == `browse`)
+    // —— 删除：confirm 取消 / 确认 + 落盘 ——
+    gui.act(CL, `select`, g4_find_row(CL, `1.2.3.4`))
+    g4_settle(100)
+    gui.act(connmgr.cm_h_del(), `click`)
+    g4_settle(120)
+    ck(`删除：进确认态（含名字）`, connmgr.cm_state_get() == `confirm` and str_find(gui.text(connmgr.cm_h_confirm_lbl()), `1.2.3.4`) >= 0)
+    gui.act(connmgr.cm_h_del_no(), `click`)
+    g4_settle(120)
+    ck(`删除：取消 → 条目保留`, connmgr.cm_state_get() == `browse` and g4_find_row(CL, `1.2.3.4`) >= 0)
+    gui.act(CL, `select`, g4_find_row(CL, `1.2.3.4`))
+    g4_settle(100)
+    gui.act(connmgr.cm_h_del(), `click`)
+    g4_settle(100)
+    gui.act(connmgr.cm_h_del_yes(), `click`)
+    g4_settle(150)
+    ck(`删除：确认 → 列表与落盘均移除`, g4_find_row(CL, `1.2.3.4`) < 0 and type_of(g6_server(CFG6, `1.2.3.4`)) == `notfound`)
+    // —— 口令补全待决态（无私钥文件的别名双击，Shell prompt_password GUI 等价）——
+    gui_bus.bus_set_hint(``)
+    gui.act(CL, `doubleclick`, g4_find_row(CL, `alpha`))
+    g4_settle(200)
+    ck(`口令补全：双击无钥别名 → 预填直输 + 待决`, connmgr.cm_has_pending() == 1 and gui.text(connmgr.cm_h_entry()) == `gautotest@127.0.0.1:2201` and str_find(gui.text(connmgr.cm_h_msg()), `口令`) >= 0)
+    gui.act(connmgr.cm_h_pw(), `set_text`, `pw123`)
+    gui.act(connmgr.cm_h_connect(), `click`)
+    g4_settle(250)
+    var dict cc = gui_bus.bus_connect_cfg_copy()
+    ck(`口令补全：连接携带口令 + 别名原字段（port/alias）`, to_string(dict_get(cc, `password`)) == `pw123` and to_int(dict_get(cc, `port`)) == 2201 and to_string(dict_get(cc, `alias`)) == `alpha`)
+    ck(`离线连接失败 → 停留登录页 + hint`, e2e_wait_hint(`连接失败`, 20) and MODE == 0)
+    // 有口令别名双击 → 直连（无待决）
+    gui_bus.bus_set_hint(``)
+    gui.act(CL, `doubleclick`, g4_find_row(CL, `beta`))
+    g4_settle(150)
+    ck(`有口令别名：双击直连（无待决）`, connmgr.cm_has_pending() == 0)
+    ck(`离线连接失败（beta）→ 停留登录页`, e2e_wait_hint(`连接失败`, 20) and MODE == 0)
+    // —— 直输目标路径（user@host[:port] + 口令框 → 连接按钮；act set_text 触发 change
+    //    清待决，e2efiles 登录路径同款）——
+    gui_bus.bus_set_hint(``)
+    gui.act(connmgr.cm_h_entry(), `set_text`, `gautotest@127.0.0.1:2203`)
+    gui.act(connmgr.cm_h_pw(), `set_text`, `directpw`)
+    gui.act(connmgr.cm_h_connect(), `click`)
+    g4_settle(250)
+    var dict cd = gui_bus.bus_connect_cfg_copy()
+    ck(`直输目标：解析 user@host:port + 口令`, to_string(dict_get(cd, `user`)) == `gautotest` and to_string(dict_get(cd, `host`)) == `127.0.0.1` and to_int(dict_get(cd, `port`)) == 2203 and to_string(dict_get(cd, `password`)) == `directpw`)
+    ck(`直输编辑 → 待决已清`, connmgr.cm_has_pending() == 0)
+    ck(`直输离线连接失败 → 停留登录页`, e2e_wait_hint(`连接失败`, 20) and MODE == 0)
+    // —— 主题：三态切换（即时生效像素差异）+ gui.json 持久化 + 启动应用 ——
+    main_set_theme(`light`)
+    g4_settle(300)
+    var stream png_l = gui.snapshot(W)
+    main_set_theme(`dark`)
+    g4_settle(300)
+    var stream png_d = gui.snapshot(W)
+    ck(`主题：暗色生效（调色板 dark=true）`, to_bool(dict_get(gui.theme(), `dark`)) == true and main_theme_mode() == `dark`)
+    ck(`主题：亮暗切换即时生效（像素级差异）`, sha256_bytes(png_l) != sha256_bytes(png_d))
+    var any gj = json_parse(file_read(GUI6))
+    ck(`主题：gui.json 持久化（theme=dark）`, type_of(gj) == `dict` and to_string(dict_get(gj, `theme`)) == `dark`)
+    main_set_theme(`system`)
+    g4_settle(200)
+    var any gj2 = json_parse(file_read(GUI6))
+    ck(`主题：交还系统（mode=system 持久化）`, main_theme_mode() == `system` and type_of(gj2) == `dict` and to_string(dict_get(gj2, `theme`)) == `system`)
+    // gui.json 启动应用（theme/font_size/fonts——缺失字体文件跳过不崩）
+    file_write(GUI6, `{"theme":"light","font_size":16,"fonts":["testcase/g6_tmp/missing.ttf"]}`)
+    main_gui_cfg_apply()
+    g4_settle(300)
+    ck(`gui.json 应用：font_size 生效 + 主题 light`, to_int(dict_get(gui.theme(), `font_size`)) == 16 and to_bool(dict_get(gui.theme(), `dark`)) == false)
+    file_write(GUI6, `{"theme":"system"}`)
+    main_gui_cfg_apply()
+    g4_settle(200)
+    // —— selftest 核（--selftest / 工具菜单 同源）——
+    ck(`selftest 核：ssh_wire 往返全绿`, main_selftest_core() == 0)
+    // golden 参考截图（登录页终态）
+    file_write_stream(`spikes/out/g6_login.png`, gui.snapshot(W))
+    // —— 关窗确认（末段：窗口销毁为终态，之后不再调 gui）——
+    var int tq = tasks.tasks_register(`download`, `g6-quit-active`)
+    gui.act(W, `close`)
+    gui.update(300)
+    ck(`关窗确认：活动任务 → 模态确认窗（含任务数）`, main_h_quit_win() != 0 and gui.window_count() == 2 and str_find(gui.text(main_h_quit_lbl()), `1 个活动任务`) >= 0)
+    file_write_stream(`spikes/out/g6_quit_overlay.png`, gui.snapshot(main_h_quit_win()))
+    gui.act(main_h_quit_no(), `click`)
+    gui.update(300)
+    ck(`关窗确认：取消 → 确认窗销毁主窗保留`, main_h_quit_win() == 0 and gui.window_count() == 1)
+    tasks.tasks_set_state(tq, `done`)
+    gui.act(W, `close`)
+    gui.update(300)
+    ck(`关窗：无活动任务 → 直接关闭`, gui.window_count() == 0)
+    print(``)
+    print(`G6 离线自检小结: PASS=` + to_string(PASS) + ` FAIL=` + to_string(FAIL))
+}
+
+function run_e2e_g6() :
+{
+    var string host = `127.0.0.1`
+    var int port = 2222
+    var string user = `gautotest`
+    var string pass = ``
+    if (list_size(ARGS) > 1) {
+        host = to_string(list_get(ARGS, 1))
+    }
+    if (list_size(ARGS) > 2) {
+        port = to_int(list_get(ARGS, 2))
+    }
+    if (list_size(ARGS) > 3) {
+        user = to_string(list_get(ARGS, 3))
+    }
+    if (list_size(ARGS) > 4) {
+        pass = to_string(list_get(ARGS, 4))
+    }
+    var int wflag = 0
+    for each (a in ARGS) {
+        if (to_string(a) == `-w`) {
+            wflag = 1
+        }
+    }
+    var int iskey = 0
+    if (pass != `` and file_exists(pass) == 1) {
+        iskey = 1
+    }
+    dir_create(`testcase/g6_golden`)
+    dir_create(`testcase/g6_tmp`)
+    var string CFG6 = ef_abs(`testcase/g6_tmp/live_config.json`)
+    if (file_exists(CFG6) == 1) {
+        file_delete(CFG6)
+    }
+    main_gui_cfg_set_path(ef_abs(`testcase/g6_tmp/gui.json`))
+    connmgr.cm_set_cfg_path(CFG6)
+    // 别名 g6alias：第 4 参为存在的文件路径 → identity（G4 临时测试密钥惯例）；否则 password
+    if (iskey == 1) {
+        config.config_save_server(CFG6, `g6alias`, host, user, port, ``, pass, ``)
+    } else {
+        config.config_save_server(CFG6, `g6alias`, host, user, port, pass, ``, ``)
+    }
+    connmgr.cm_refresh()
+    g4_settle(300)
+    print(`== G6 E2E（真机 sshd ` + host + `:` + to_string(port) + `，连接管理器 + 全局整合）==`)
+    ck(`启动在登录页`, MODE == 0)
+    var int CL = connmgr.cm_h_list()
+    ck(`别名列表（g6alias，临时 config）`, g4_find_row(CL, `g6alias`) >= 0)
+    // —— 别名双击直连（`gshell ubuntu` 的 GUI 等价）——
+    gui.act(CL, `doubleclick`, g4_find_row(CL, `g6alias`))
+    ck(`别名双击 → 连接 → 主页`, e2e_wait(cond_of(`main`), 40))
+    e2e_wait(cond_has(`contains`, `$`), 15)
+    e2e_type(`echo G6OK$((6*8))`)
+    e2e_enter()
+    ck(`shell 往返（G6OK48）`, e2e_wait(cond_has(`contains`, `G6OK48`), 15))
+    // —— 菜单「新建连接」→ 断开回登录页 ——
+    mn_new_connection(null)
+    ck(`新建连接 → 断开回登录页`, e2e_wait(cond_of(`login`), 15))
+    // —— CLI 全字段对拍（纯函数断言 + main_cli_start 活体直连同源路径）——
+    var list argv6 = list_new()
+    list_push(argv6, user + `@` + host)
+    list_push(argv6, `-p`)
+    list_push(argv6, to_string(port))
+    list_push(argv6, `-i`)
+    if (iskey == 1) {
+        list_push(argv6, pass)
+    } else {
+        list_push(argv6, `testcase/g6_tmp/nokey`)
+    }
+    list_push(argv6, `-L`)
+    list_push(argv6, `127.0.0.1:18601:localhost:80`)
+    list_push(argv6, `-R`)
+    list_push(argv6, `18600:127.0.0.1:9`)
+    list_push(argv6, `-D`)
+    list_push(argv6, `127.0.0.1:18602`)
+    list_push(argv6, `--config`)
+    list_push(argv6, CFG6)
+    list_push(argv6, `-v`)
+    var dict cfg6 = config.config_load(argv6)
+    ck(`CLI：target 解析 user@host`, to_string(dict_get(cfg6, `user`)) == user and to_string(dict_get(cfg6, `host`)) == host)
+    ck(`CLI：-p 端口生效`, to_int(dict_get(cfg6, `port`)) == port)
+    ck(`CLI：-v verbose`, to_int(dict_get(cfg6, `verbose`)) == 1)
+    ck(`CLI：-L/-R/-D → forwards 3 条`, list_size(dict_get(cfg6, `forwards`)) == 3)
+    ck(`CLI：--config → servers 表可见`, dict_has(dict_get(cfg6, `servers`), `g6alias`))
+    if (iskey == 1) {
+        ck(`CLI：-i identity（展开后）`, to_string(dict_get(cfg6, `identity`)) == config.config_expand(pass))
+    } else {
+        ck(`CLI：-i identity（指定路径）`, str_find(to_string(dict_get(cfg6, `identity`)), `nokey`) >= 0)
+    }
+    var int rc6 = main_cli_start(argv6)
+    if (iskey == 1) {
+        ck(`CLI 直连（私钥）→ 直接建连`, rc6 == 1)
+    } else {
+        ck(`CLI 直连（无钥无口令）→ 登录页口令补全待决`, rc6 == 2 and connmgr.cm_has_pending() == 1)
+        gui.act(connmgr.cm_h_pw(), `set_text`, pass)
+        gui.act(connmgr.cm_h_connect(), `click`)
+    }
+    ck(`CLI 直连 → 主页`, e2e_wait(cond_of(`main`), 40))
+    e2e_wait(cond_has(`contains`, `$`), 15)
+    g4_settle(1200)   // 等 -R tcpip-forward 全局应答
+    ck(`连接后 CLI forwards 自动注入（3 条）`, list_size(fwd.fwd_rules_snapshot()) == 3)
+    var any rfr6 = g4_find_rule(`-R`)
+    var string rst6 = ``
+    if (type_of(rfr6) != `notfound`) {
+        var any rraw6 = fwd.fwd_rule_get(dict_get(rfr6, `id`))
+        if (type_of(rraw6) != `notfound`) {
+            rst6 = to_string(dict_get(rraw6, `greq_state`))
+        }
+    }
+    ck(`-R tcpip-forward 被服务端接受（greq ok）`, rst6 == `ok`)
+    if (wflag == 1) {
+        main_jump(4)
+        g4_settle(400)
+        file_write_stream(`testcase/g6_golden/e2e_ports_cli.png`, gui.snapshot(W))
+        main_jump(1)
+        g4_settle(300)
+    }
+    main_disconnect(null)
+    ck(`断开 → 登录页`, e2e_wait(cond_of(`login`), 15))
+    ck(`断开 → forwards 全关（fwd_shutdown）`, list_size(fwd.fwd_rules_snapshot()) == 0)
+    // —— 别名直连（`gshell <别名> --config …` 对拍）——
+    var list argv7 = list_new()
+    list_push(argv7, `g6alias`)
+    list_push(argv7, `--config`)
+    list_push(argv7, CFG6)
+    var dict cfg7 = config.config_load(argv7)
+    ck(`别名直连：host/alias/port 取自条目`, to_string(dict_get(cfg7, `host`)) == host and to_string(dict_get(cfg7, `alias`)) == `g6alias` and to_int(dict_get(cfg7, `port`)) == port)
+    var int rc7 = main_cli_start(argv7)
+    ck(`别名直连 → 直接建连（条目已存口令/私钥）`, rc7 == 1)
+    ck(`别名直连 → 主页`, e2e_wait(cond_of(`main`), 40))
+    main_disconnect(null)
+    e2e_wait(cond_of(`login`), 15)
+    // —— 登录页 新建→连接→往返→删除 全流程（live，act 同路径）——
+    gui.act(connmgr.cm_h_new(), `click`)
+    g4_settle(150)
+    gui.act(connmgr.cm_h_form_name(), `set_text`, `g6new`)
+    gui.act(connmgr.cm_h_form_host(), `set_text`, host)
+    gui.act(connmgr.cm_h_form_port(), `set_text`, to_string(port))
+    gui.act(connmgr.cm_h_form_user(), `set_text`, user)
+    if (iskey == 1) {
+        gui.act(connmgr.cm_h_form_key(), `set_text`, pass)
+    } else {
+        gui.act(connmgr.cm_h_form_pass(), `set_text`, pass)
+    }
+    gui.act(connmgr.cm_h_form_save(), `click`)
+    g4_settle(250)
+    ck(`新建别名保存入列`, g4_find_row(CL, `g6new`) >= 0)
+    gui.act(CL, `doubleclick`, g4_find_row(CL, `g6new`))
+    ck(`新建别名双击 → 连接 → 主页`, e2e_wait(cond_of(`main`), 40))
+    e2e_wait(cond_has(`contains`, `$`), 15)
+    e2e_type(`echo G6NEW$((7*9))`)
+    e2e_enter()
+    ck(`新建别名会话往返（G6NEW63）`, e2e_wait(cond_has(`contains`, `G6NEW63`), 15))
+    main_disconnect(null)
+    e2e_wait(cond_of(`login`), 15)
+    gui.act(CL, `select`, g4_find_row(CL, `g6new`))
+    g4_settle(150)
+    gui.act(connmgr.cm_h_del(), `click`)
+    g4_settle(150)
+    gui.act(connmgr.cm_h_del_yes(), `click`)
+    g4_settle(250)
+    ck(`删除别名 → 列表与落盘均移除`, g4_find_row(CL, `g6new`) < 0 and type_of(g6_server(CFG6, `g6new`)) == `notfound`)
+    // —— 主题亮暗活体切换（即时生效 + golden）——
+    main_set_theme(`light`)
+    g4_settle(400)
+    var stream pngL = gui.snapshot(W)
+    main_set_theme(`dark`)
+    g4_settle(400)
+    var stream pngD = gui.snapshot(W)
+    ck(`亮暗切换即时生效（像素级差异）`, sha256_bytes(pngL) != sha256_bytes(pngD))
+    ck(`暗色调色板生效`, to_bool(dict_get(gui.theme(), `dark`)) == true)
+    if (wflag == 1) {
+        file_write_stream(`testcase/g6_golden/theme_light.png`, pngL)
+        file_write_stream(`testcase/g6_golden/theme_dark.png`, pngD)
+        print(`  (golden 基线已写入：theme_light.png / theme_dark.png / e2e_ports_cli.png)`)
+    }
+    main_set_theme(`system`)
+    g4_settle(200)
+    // —— 关窗确认（live 末段：模态确认窗 → 取消 → 仍要退出 → 窗口销毁）——
+    var int tq6 = tasks.tasks_register(`download`, `g6-live-quit`)
+    gui.act(W, `close`)
+    gui.update(300)
+    ck(`关窗确认：活动任务 → 模态确认窗`, main_h_quit_win() != 0 and gui.window_count() == 2 and str_find(gui.text(main_h_quit_lbl()), `1 个活动任务`) >= 0)
+    if (wflag == 1) {
+        file_write_stream(`testcase/g6_golden/quit_confirm.png`, gui.snapshot(main_h_quit_win()))
+    }
+    gui.act(main_h_quit_no(), `click`)
+    gui.update(300)
+    ck(`关窗确认：取消 → 确认窗销毁主窗保留`, main_h_quit_win() == 0 and gui.window_count() == 1)
+    gui.act(W, `close`)
+    gui.update(300)
+    gui.act(main_h_quit_yes(), `click`)
+    gui.update(300)
+    ck(`关窗确认：仍要退出 → 窗口全销毁`, gui.window_count() == 0)
+    // 清理：临时 live config（golden 截图保留）
+    if (file_exists(CFG6) == 1) {
+        file_delete(CFG6)
+    }
+    print(``)
+    print(`G6 E2E 小结: PASS=` + to_string(PASS) + ` FAIL=` + to_string(FAIL))
+}
+
 // ==================== 主流程 ====================
 
 ARGS = args()
@@ -2325,13 +3376,47 @@ if (list_size(ARGS) > 0) {
     MODE_ARG = to_string(list_get(ARGS, 0))
 }
 
-if (MODE_ARG != `e2e` and MODE_ARG != `e2eg4` and MODE_ARG != `e2efiles` and MODE_ARG != `e2eg5`) {
+// 纯 CLI 形态（不开窗口，Shell run() 对拍）：--version / -h|--help / --selftest
+if (MODE_ARG == `--version`) {
+    print(`gshell ` + GSHELL_VERSION)
+    process_exit(0)
+}
+if (MODE_ARG == `-h` or MODE_ARG == `--help`) {
+    print_banner()
+    print_usage()
+    process_exit(0)
+}
+if (MODE_ARG == `--selftest`) {
+    print_banner()
+    print(`运行自检…`)
+    var int st_fail = main_selftest_core()
+    if (st_fail == 0) {
+        print(`  ssh_wire 自检通过（u32 / string+NUL / mpint32 往返）`)
+    } else {
+        print(`  ssh_wire 自检失败：` + to_string(st_fail) + ` 项`)
+    }
+    process_exit(st_fail)
+}
+
+plugin_load(`json`)
+
+if (MODE_ARG != `e2e` and MODE_ARG != `e2eg4` and MODE_ARG != `e2efiles` and MODE_ARG != `e2eg5` and MODE_ARG != `e2eg6`) {
     try {
         CLI = config.config_parse_cli(ARGS)
     } catch (e) {
         print(`gshell: ` + to_string(e))
     }
 }
+
+// --config 生效路径（G6）：connmgr 列表与「打开配置目录」菜单同源（Shell run_connmgr 对拍）
+CFG_PATH_MAIN = config.config_default_path()
+if (dict_has(CLI, `config_path`)) {
+    CFG_PATH_MAIN = config.config_expand(to_string(dict_get(CLI, `config_path`)))
+    connmgr.cm_set_cfg_path(CFG_PATH_MAIN)
+}
+
+// 主题/字体配置最终化（gui.json——窗口创建前应用，避免首帧闪变；G0 尖峰①组合字体入口）
+main_gui_cfg_apply()
 
 W = gui.window(`gshell`, 1024, 680)
 build_status_bar()
@@ -2355,6 +3440,7 @@ gui_bus.bus_start(STATUS_LBL, HINT_LBL)
 gui.on(W, `key`, `main_on_key`)
 gui.on(W, `resize`, `main_on_resize`)
 gui.on(W, `file_dialog`, `main_on_file_dialog`)
+gui.on(W, `close`, `main_on_close`)
 build_menus()
 
 // 初始页：无参=登录页（ADR-4）；`main`/`selfcheck`/`g4check`/`g5check` 直接主页形态
@@ -2367,17 +3453,10 @@ if (START_MAIN == 1) {
     gui_bus.bus_set_active_view(`view_shell`)
 }
 
-// CLI 直连（有目标参数 → 不等登录页；G6 全字段，本卡先连通路径）
+// CLI 直连（G6 全字段：别名/user@host + -p/-i/-L/-R/-D/--config/-v；无私钥且无口令 →
+// 登录页口令补全待决态——main_cli_start 内统一处理，forwards 连接成功后自动注入）
 if (MODE_ARG == `` and dict_has(CLI, `target`)) {
-    try {
-        LAST_CFG = config.config_load(ARGS)
-        if (dict_has(LAST_CFG, `password`) == false and to_string(dict_get(LAST_CFG, `identity`)) == ``) {
-            print(`gshell: 无私钥且无口令——G6 登录页表单补全`)
-        }
-        gui_bus.bus_connect_async(LAST_CFG)
-    } catch (e) {
-        print(`gshell: ` + to_string(e))
-    }
+    main_cli_start(ARGS)
 }
 
 if (MODE_ARG == `selfcheck`) {
@@ -2394,6 +3473,10 @@ if (MODE_ARG == `selfcheck`) {
     run_g5check()
 } else if (MODE_ARG == `e2eg5`) {
     run_e2e_g5()
+} else if (MODE_ARG == `g6check`) {
+    run_g6check()
+} else if (MODE_ARG == `e2eg6`) {
+    run_e2e_g6()
 } else {
     gui.mainloop()
 }

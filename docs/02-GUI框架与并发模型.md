@@ -60,7 +60,7 @@ on_reserve_key(key,mods) // 全局保留键命中时路由到此；返回 1=已�
 
 **单窗口状态机**（ADR-4）：`gui.window(title, 1024, 680)` 一个窗口两副面孔：
 
-1. **登录页**（无参数启动）：已存别名 listbox（来自 config `servers`）+ 工具条（连接/新建/删除/直接输入 user@host 输入框）+ 状态行。连接成功 → 原地切主页；断开 → 回登录页（列表保留）。`myssh ubuntu` 式直连（CLI 别名/`user@host`/`-p/-i/-L/-R/-D/--config/-v` 参数继承 Shell config 模块）跳过登录页直接进主页。
+1. **登录页**（无参数启动）：已存别名 listbox（来自 config `servers`，行 = `名字 → user@host:port [key]/[pw]`）+ 工具条（连接/新建/编辑/复制/删除/刷新 + 直输 user@host[:port] 输入框 + 口令框）+ 常驻消息行。新建/编辑/复制 = 页内表单态（七字段，私钥「浏览…」经 bus 文件对话框队列）；删除 = 页内 confirm 态（G6 实装，§6 纪律）。**口令补全待决态**（Shell prompt_password 的 GUI 等价）：目标无私钥文件且无已存口令 → 预填直输框 + 聚焦口令框，输入后以 待决 cfg + 口令 建连。连接成功 → 原地切主页；断开 → 回登录页（列表保留，待决清空）。`myssh ubuntu` 式直连（CLI 别名/`user@host`/`-p/-i/-L/-R/-D/--config/-v` 参数继承 Shell config 模块）跳过登录页直接进主页（缺口令 → 落登录页待决态）。
 2. **主页**：`gui.tabs` 六页（Shell/Files/Tasks/Ports/Mirror/Command——页即 frame，各视图 build 进去），底部**状态栏**（连接态 + RTT（`[已连接] · Nms`，5s 自刷，继承 Shell）+ 活动任务数/速度 + 当前视图 hint 区）。状态栏三件：`STATUS_LBL`（连接态+活动任务数/速度，速度经 `tasks.format_speed`）+ `HINT_LBL`（当前视图 hint，靠右）+ 焦点锚点；**pack 顺序锚点先占右端**——pack 切片按调用顺序，长文本标签会把后 pack 的控件挤成 0 宽（G4 实测挤爆锚点导致 `gui.focus` 抛错），溢出时裁状态标签（文本被裁不致命，控件 0 宽则焦点崩）。
 
 ```
@@ -76,8 +76,9 @@ on_reserve_key(key,mods) // 全局保留键命中时路由到此；返回 1=已�
 └─────────────────────────────────────────────────┘
 ```
 
-- **菜单栏**（一层下拉，无自定义快捷键——库限制）：会话（新建连接/断开/重连/退出）、视图（六页跳转 = `tab_select`）、工具（部署 agent/打开配置目录/立即体检 selftest）、帮助（关于/版本）。
-- **全局保留键**（窗口 handler 层截获，先于透传）：`Ctrl+Tab`/`Ctrl+Shift+Tab`/`Ctrl+PageDown/U` 切页；`Ctrl+1..6` 跳页；`Ctrl+Shift+V` 粘贴（路由给终端页/聚焦天线）；`Ctrl+Shift+I` 中文输入（聚焦天线）。其余按键默认透传（[01](01-终端仿真层设计.md) §6）。焦点在某页输入控件（搜索框/天线）时该控件吃掉的键不再全局化——各页 hint 行写明当页键位。
+- **菜单栏**（一层下拉，无自定义快捷键——库限制；G6 全量实装）：会话（新建连接…=断开回登录页/断开/重连/退出=关窗确认同路径）、视图（六页跳转 = `tab_select` + 主题：跟随系统/亮色/暗色）、工具（部署 agent/打开配置目录（平台 opener + 延迟收割）/立即自检（wire 往返+GUI 件→dialog 结果页））、帮助（关于/版本）。参数化动作（跳页）经窗口 `menu` 事件按项 ID 分发，无参动作直接挂 command。
+- **关窗确认（G6 裁决）**：窗口 `close` 事件绑定即接管（库不再默认关窗）。有活动任务（tasks_snapshot active >0）或连接建立中 → **模态子窗口**（`parent:` 主窗 + `modal: true`，按需创建、答完销毁）[仍要退出]/[取消]，Esc=取消；否则直接退出。载体裁决：**不用主窗内 place 覆盖层**——实测被后布局的 listbox 命中测试压住（act 拒点「covered by」，兄弟 z 序不受创建序控制）；**不用 gui.dialog**（阻塞事件循环，G4 裁决）。模态子窗口不跑嵌套事件循环（mainloop/bus_tick 照转）、按钮真控件（act 同路径）。**退出收口纪律**：`bus_stop()`（after_cancel 注销 bus_tick/render/ping 三个 every 句柄）先于 `gui.destroy(W)`——否则已排队的一拍 timer 写已销毁控件（stderr `timer failed: gui_set unknown handle`，e2eg6 实测）。
+- **全局保留键**（窗口 handler 层截获，先于透传）：`Ctrl+Tab`/`Ctrl+Shift+Tab`/`Ctrl+PageDown/U` 切页；`Ctrl+1..6` 跳页；`Ctrl+Shift+V` 粘贴（路由给终端页/聚焦天线）；`Ctrl+Shift+I` 中文输入（聚焦天线）。其余按键默认透传（[01](01-终端仿真层设计.md) §6）。焦点在某页输入控件（搜索框/天线）时该控件吃掉的键不再全局化——各页 hint 行写明当页键位。关窗确认窗开着时主窗保留键整体吞掉（准模态；Esc=取消经确认窗自己的 key handler）。
 - **标题栏**：窗口标题 = `gshell — <当前会话>`；各标签页标题 = 视图名（Shell 会话页可被 OSC 标题改写）。
 
 ## 5. 事件路由分层（键盘）
@@ -108,8 +109,9 @@ on_reserve_key(key,mods) // 全局保留键命中时路由到此；返回 1=已�
 
 ## 7. 主题、字体与 DPI
 
-- 主题跟随系统亮/暗（库默认），`gui.theme(accent:…)` 允许品牌微调；亮暗切换即时生效（库保证）。
-- **字体**：UI 用库默认链（Inter + 系统 CJK）；终端区等宽按 G0 尖峰①实测落定（见 [01](01-终端仿真层设计.md) §8：ASCII 网格达标、CJK 按码点宽不达网格）——部署侧按平台清单把等宽字体顶到链首（`TABBY_GUI_FONT`：Windows `consolas.ttf;cascadia.ttf`、Linux `DejaVuSansMono.ttf;NotoSansMonoCJKsc`、macOS `SF Mono`，`font_add`/`font_add_data` 追加通道实测可用），G7 字体配置项需留「拉丁+CJK 宽度比匹配的组合字体」入口以消除混合行列漂移。
+- 主题跟随系统亮/暗（库默认），`gui.theme(accent:…)` 允许品牌微调；亮暗切换即时生效（库保证）。**G6 实装**：视图菜单「主题 → 跟随系统/亮色/暗色」运行期切换（`gui.theme(dark: null/false/true)`，即时生效）+ 持久化 `~/.myssh/gui.json` 的 `theme` 键（读改写，保留其它键）；启动时窗口创建前应用（避免首帧闪变）。
+- **`~/.myssh/gui.json`（G6，GUI 层自有文件——不入 config 快照，快照 defaults 未知字段会告警）**：`{"theme":"system|light|dark", "font_size":6..96, "accent":"#rrggbb", "fonts":["path.ttf",…]}`。`font_size/accent` 经 `gui.theme`（改了会重排，库行为）；`fonts` 逐个 `gui.font_add` 追加链尾 = **G0 尖峰①结论的组合字体入口**（「拉丁+CJK 宽度比匹配」的字体文件放这里即参与回退链，消除混合行列漂移；等宽链首仍由 `TABBY_GUI_FONT` 部署侧决定，运行期不可改）；缺失字体文件跳过并告警不崩。启动应用仅一次；运行期菜单只暴露 theme（font_size/accent/fonts 改文件后重启生效）。
+- **字体**：UI 用库默认链（Inter + 系统 CJK）；终端区等宽按 G0 尖峰①实测落定（见 [01](01-终端仿真层设计.md) §8：ASCII 网格达标、CJK 按码点宽不达网格）——部署侧按平台清单把等宽字体顶到链首（`TABBY_GUI_FONT`：Windows `consolas.ttf;cascadia.ttf`、Linux `DejaVuSansMono.ttf;NotoSansMonoCJKsc`、macOS `SF Mono`，`font_add`/`font_add_data` 追加通道实测可用），G7 打包固化平台清单。
 - DPI 全逻辑像素，跨缩放显示器自动重排（库保证）；字号变更后各视图按度量重算格数（[01](01-终端仿真层设计.md) §9）。
 
 ## 8. 自动化与测试钩子

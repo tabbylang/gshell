@@ -472,13 +472,36 @@ function bus_render_tick_count() :
     return RENDER_TICKS
 }
 
+var int TICK_H = 0                     // every 句柄（bus_stop 注销用——关窗后 timer 不得再跑）
+var int RENDER_H = 0
+var int PING_H = 0
+
 function bus_start(status_lbl, hint_lbl) :
 {
     STATUS_LBL = status_lbl
     HINT_LBL = hint_lbl
-    gui.every(30, `bus_tick`)
-    gui.every(40, `bus_render_tick`)   // render_flush ≥33ms（docs/02 §2）
-    gui.every(5000, `bus_ping_tick`)   // agent RTT（docs/02 §2：5s 周期，就绪时 2s 限界）
+    TICK_H = gui.every(30, `bus_tick`)
+    RENDER_H = gui.every(40, `bus_render_tick`)   // render_flush ≥33ms（docs/02 §2）
+    PING_H = gui.every(5000, `bus_ping_tick`)     // agent RTT（docs/02 §2：5s 周期，就绪时 2s 限界）
+    return 1
+}
+
+// bus_stop：注销全部定时器（退出路径先停表再销毁窗口——否则已排队的一拍 timer 会写
+// 已销毁控件，stderr 吐 gui_set unknown handle；G6 e2eg6 实测）
+function bus_stop() :
+{
+    if (TICK_H != 0) {
+        gui.after_cancel(TICK_H)
+        TICK_H = 0
+    }
+    if (RENDER_H != 0) {
+        gui.after_cancel(RENDER_H)
+        RENDER_H = 0
+    }
+    if (PING_H != 0) {
+        gui.after_cancel(PING_H)
+        PING_H = 0
+    }
     return 1
 }
 
@@ -521,11 +544,14 @@ function bus_status_text() :
     return s
 }
 
+var string LAST_HINT = ``
+
 function bus_set_status(text) :
 {
-    // 兼容 G0 骨架入口：直接写状态栏（G6 起各视图 hint 经 bus_set_hint 汇入）
+    // 兼容 G0 骨架入口：直接写状态栏（各视图 hint 经 bus_set_hint 汇入）
+    LAST_HINT = to_string(text)
     if (HINT_LBL != 0) {
-        gui.set_text(HINT_LBL, text)
+        gui.set_text(HINT_LBL, LAST_HINT)
     }
     if (STATUS_LBL != 0) {
         gui.set_text(STATUS_LBL, bus_status_text())
@@ -534,12 +560,19 @@ function bus_set_status(text) :
 
 function bus_set_hint(text) :
 {
+    LAST_HINT = to_string(text)
     if (HINT_LBL != 0) {
-        gui.set_text(HINT_LBL, text)
+        gui.set_text(HINT_LBL, LAST_HINT)
     }
     if (STATUS_LBL != 0) {
         gui.set_text(STATUS_LBL, bus_status_text())
     }
+}
+
+// 当前 hint 文本回读（测试断言/菜单反馈用——HINT_LBL 未装配时也可用）
+function bus_hint_text() :
+{
+    return LAST_HINT
 }
 
 function bus_update_status() :

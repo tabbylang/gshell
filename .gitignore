@@ -7,3 +7,4 @@ testcase/g5_local/
 testcase/g5_e2e_local/
 testcase/g5_mirror.json
 testcase/g5_cmds.json
+testcase/g6_tmp/

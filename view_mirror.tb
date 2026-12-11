@@ -704,13 +704,27 @@ function vm_on_diff(ev) :
         vm_set_msg(`本地/远端目录不能为空`)
         return 0
     }
+    // 本地目录存在性守卫：快照 agent_local_walk 直接 `var string = dir_list(...)`，而
+    // dir_list 对不存在目录实测返回 int 0（文档口径 ""——分歧登记观察项）→ 类型错穿到
+    // handler（UI 停在「正在生成差异预览…」无反馈）。快照不动（C10），GUI 侧先挡（G5
+    // shfs_run 未连接守卫同款处理）。
+    if (dir_exists(ld) == 0) {
+        vm_set_msg(`本地目录不存在：` + ld)
+        return 0
+    }
     vm_set_msg(`正在生成差异预览…`)
     var any remote = ac.agent_sync_manifest(rd, va.VA_SYNC_DEPTH)
     if (type_of(remote) == `notfound`) {
         vm_set_msg(`远端清单获取失败`)
         return 0
     }
-    var list local = ac.agent_local_manifest(ld, va.VA_SYNC_DEPTH)
+    var list local = list_new()
+    try {
+        local = ac.agent_local_manifest(ld, va.VA_SYNC_DEPTH)
+    } catch (e) {
+        vm_set_msg(`本地目录扫描失败：` + to_string(e))
+        return 0
+    }
     var list last = va.va_load_last()
     var int mode = to_int(va.va_get(`sync_mode`, 0))
     var list dl = ac.agent_sync_diff(local, remote, last, mode)
